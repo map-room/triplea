@@ -241,7 +241,7 @@ class ProPurchaseAiPlacementSpreadTest {
     }
 
     purchaseAi.redistributeLandPlacementUnits(
-        purchaseTerritories, new ArrayList<>(List.of(wgPlace, romaniaPlace)));
+        purchaseTerritories, new ArrayList<>(List.of(wgPlace, romaniaPlace)), Set.of());
 
     assertThat(wgPlace.getPlaceUnits().size()).as("Western Germany cap 10").isLessThanOrEqualTo(10);
     assertThat(romaniaPlace.getPlaceUnits().size()).as("Romania cap 10").isLessThanOrEqualTo(10);
