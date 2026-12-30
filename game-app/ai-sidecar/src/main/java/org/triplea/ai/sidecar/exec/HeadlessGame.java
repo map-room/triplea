@@ -83,6 +83,11 @@ final class HeadlessGame implements IGame {
   }
 
   @Override
+  public void saveGameForOtherPlayers(final Path f) {
+    throw new UnsupportedOperationException("HeadlessGame cannot save");
+  }
+
+  @Override
   public ResourceLoader getResourceLoader() {
     throw new UnsupportedOperationException("HeadlessGame has no resource loader");
   }
