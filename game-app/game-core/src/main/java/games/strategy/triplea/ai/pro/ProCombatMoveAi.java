@@ -8,9 +8,11 @@ import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.MoveDescription;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.data.UnitType;
 import games.strategy.triplea.Properties;
 import games.strategy.triplea.UnitUtils;
 import games.strategy.triplea.ai.pro.data.ProBattleResult;
+import games.strategy.triplea.ai.pro.data.ProMyMoveOptions;
 import games.strategy.triplea.ai.pro.data.ProOtherMoveOptions;
 import games.strategy.triplea.ai.pro.data.ProPurchaseOption;
 import games.strategy.triplea.ai.pro.data.ProTerritory;
@@ -28,6 +30,7 @@ import games.strategy.triplea.ai.pro.util.ProPurchaseUtils;
 import games.strategy.triplea.ai.pro.util.ProSeaBlockerUtils;
 import games.strategy.triplea.ai.pro.util.ProSortMoveOptionsUtils;
 import games.strategy.triplea.ai.pro.util.ProTerritoryValueUtils;
+import games.strategy.triplea.ai.pro.util.ProThreatUtils;
 import games.strategy.triplea.ai.pro.util.ProTransportUtils;
 import games.strategy.triplea.ai.pro.util.ProUtils;
 import games.strategy.triplea.attachments.TerritoryAttachment;
@@ -41,6 +44,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +69,21 @@ public class ProCombatMoveAi {
   /** Weight of the enemy's counter-attack TUV swing in a trade's value, as in the attack value. */
   private static final double TRADE_COUNTER_WEIGHT = 2.0 / 3;
 
+  /**
+   * Least gain, in TUV, that sends a spare plane to an attack. A gain is the difference of two
+   * simulations of about 100 battles, so a smaller one is mostly sampling noise.
+   */
+  private static final double MIN_PLANE_GAIN = 1;
+
+  /**
+   * Least chance to capture, in percent, of an attack that is no risk for the planes in it: at most
+   * one of about 100 simulated battles fails.
+   */
+  private static final double MIN_SAFE_CAPTURE = 98;
+
+  /** What a bomber's raid is expected to cost the enemy. */
+  private static final int RAID_DAMAGE = 3;
+
   private static final int MIN_BOMBING_SCORE = 4; // Avoid bombing low production factories with AA
 
   private final AbstractProAi ai;
@@ -75,6 +94,9 @@ public class ProCombatMoveAi {
   private ProTerritoryManager territoryManager;
   private boolean isDefensive;
   private boolean isBombing;
+
+  /** Where planes can land after their attack, and what they risk there. Hard Beta only. */
+  private @Nullable ProPlaneLandings planeLandings;
 
   ProCombatMoveAi(final AbstractProAi ai) {
     this.ai = ai;
@@ -95,6 +117,7 @@ public class ProCombatMoveAi {
         !ProBattleUtils.territoryHasLocalLandSuperiority(
             proData, proData.getMyCapital(), ProBattleUtils.MEDIUM_RANGE, player);
     isBombing = false;
+    planeLandings = null;
     ProLogger.debug("Currently in defensive stance: " + isDefensive);
 
     // Find the maximum number of units that can attack each territory and max enemy defenders
@@ -118,11 +141,25 @@ public class ProCombatMoveAi {
     refreshEnemyAttackOptions(attackOptions);
     removeTerritoriesThatArentWorthAttacking(attackOptions);
 
+    if (proData.isBeta()) {
+      planeLandings = new ProPlaneLandings(calc, proData, getTerritories(attackOptions));
+    }
+
     // Determine how many units to attack each territory with
-    final List<Unit> alreadyMovedUnits =
-        moveOneDefenderToLandTerritoriesBorderingEnemy(attackOptions);
+    final Map<Unit, Set<Territory>> moveOptionsBeforeGuards =
+        new HashMap<>(territoryManager.getAttackOptions().getUnitMoveMap());
+    List<Unit> alreadyMovedUnits = moveOneDefenderToLandTerritoriesBorderingEnemy(attackOptions);
     final List<ProTerritory> beforeWorthCheck = new ArrayList<>(attackOptions);
     determineUnitsToAttackWith(attackOptions, alreadyMovedUnits);
+    if (proData.isBeta() && attackOptions.size() < beforeWorthCheck.size()) {
+      alreadyMovedUnits =
+          releaseGuardsThatCostAnAttack(
+              attackOptions, beforeWorthCheck, alreadyMovedUnits, moveOptionsBeforeGuards);
+    }
+    if (proData.isBeta()) {
+      giveUpCheapAttacksForBetterOnes(attackOptions, beforeWorthCheck, alreadyMovedUnits);
+      dropAttacksThatCostTheirPlanes(attackOptions, alreadyMovedUnits);
+    }
     reAddRemovedAmphibAttacks(
         attackOptions, beforeWorthCheck, removedBySelection, alreadyMovedUnits);
 
@@ -140,6 +177,11 @@ public class ProCombatMoveAi {
     if (proData.getMyCapital() != null && proData.getMyCapital().isOwnedBy(player)) {
       removeAttacksUntilCapitalCanBeHeld(
           attackOptions, proData.getPurchaseOptions().getLandOptions());
+      if (proData.isBeta()) {
+        attackOptions.stream()
+            .filter(attack -> !strafeRetreats.containsKey(attack.getTerritory().getName()))
+            .forEach(this::spareStrandedPlanes);
+      }
     } else if (proData.getMyCapital() != null && proData.isBeta()) {
       removeAttacksUntilRecapturedCapitalCanBeHeld(attackOptions);
     }
@@ -153,6 +195,7 @@ public class ProCombatMoveAi {
     dropLandingsBlockedByEnemySubs();
     if (proData.isBeta()) {
       releaseSeaBlockersFromAttacks();
+      sendIdlePlanesFromCarriers();
     }
 
     planParadrops();
@@ -297,7 +340,8 @@ public class ProCombatMoveAi {
       double attackValue =
           ProScoring.attackPriority(
               new ProScoring.AttackTarget(
-                  patd.getMaxBattleResult().getTuvSwing(),
+                  patd.getMaxBattleResult().getTuvSwing()
+                      + findExpectedThreatRelief(t, patd.getMaxBattleResult()),
                   production,
                   !t.isWater(),
                   ProUtils.isNeutralLand(t),
@@ -508,13 +552,10 @@ public class ProCombatMoveAi {
   }
 
   /**
-   * Whether an attack wins too rarely to plan. Hard Beta counts only wins that keep a land unit to
-   * take the territory; the average survivors can include one when the capture is a coin flip.
+   * Whether an attack wins too rarely to plan. A win can still fail to capture; what that costs
+   * shows in the attack's value.
    */
   private boolean capturesTooRarely(final ProBattleResult result) {
-    if (proData.isBeta()) {
-      return result.getCapturePercentage() < proData.getMinWinPercentage();
-    }
     return result.getWinPercentage() < proData.getMinWinPercentage()
         || !result.isHasLandUnitRemaining();
   }
@@ -533,10 +574,15 @@ public class ProCombatMoveAi {
 
   /** Whether a plane can tip the attack on {@code t}: it has real defenders, no AA, no rout. */
   private boolean canAirTipAttack(final Territory t, final ProTerritory patd) {
+    return hasDefendersWithoutAa(patd)
+        && !ProBattleUtils.checkForOverwhelmingWin(
+            t, patd.getUnits(), patd.getMaxEnemyDefenders(player));
+  }
+
+  private boolean hasDefendersWithoutAa(final ProTerritory patd) {
     final List<Unit> defenders = patd.getMaxEnemyDefenders(player);
     return defenders.stream().anyMatch(ProMatches.unitIsEnemyAndNotInfa(player))
-        && defenders.stream().noneMatch(Matches.unitIsAaForAnything())
-        && !ProBattleUtils.checkForOverwhelmingWin(t, patd.getUnits(), defenders);
+        && defenders.stream().noneMatch(Matches.unitIsAaForAnything());
   }
 
   /**
@@ -558,6 +604,111 @@ public class ProCombatMoveAi {
     return mostValuableUnsureAttack(unsure, proData.getWinPercentage())
         .map(ProTerritory::getTerritory)
         .orElse(lowestOdds);
+  }
+
+  /**
+   * Moves each plane that its attack wins without to the attack it improves most, or to none.
+   * Planes are assigned before landings, so the landing can win an attack that already took them.
+   */
+  private void reassignSparePlanes(final List<ProTerritory> attacks) {
+    final Map<Unit, Set<Territory>> unitMoveMap =
+        territoryManager.getAttackOptions().getUnitMoveMap();
+    final Map<Unit, List<ProTerritory>> otherAttacks = new LinkedHashMap<>();
+    for (final ProTerritory from : attacks) {
+      for (final Unit plane : CollectionUtils.getMatches(from.getUnits(), Matches.unitIsAir())) {
+        if (from.isStrafing() || !winsWithout(from, plane)) {
+          continue;
+        }
+        final Set<Territory> inReach = unitMoveMap.getOrDefault(plane, Set.of());
+        otherAttacks.put(
+            plane,
+            CollectionUtils.getMatches(
+                attacks,
+                to ->
+                    !to.equals(from)
+                        && !to.isStrafing()
+                        && inReach.contains(to.getTerritory())
+                        && canAirTipAttack(to.getTerritory(), to)
+                        && canAirSafelyLandAfterAttack(plane, to.getTerritory())));
+      }
+    }
+    // Taking out a plane can make the next one needed, so those with another attack go first
+    final List<Unit> planes = new ArrayList<>(otherAttacks.keySet());
+    planes.sort(Comparator.comparingInt(plane -> -otherAttacks.get(plane).size()));
+    for (final Unit plane : planes) {
+      final ProTerritory from =
+          attacks.stream().filter(a -> a.getUnits().contains(plane)).findAny().orElseThrow();
+      if (!winsWithout(from, plane)) {
+        continue;
+      }
+      from.getUnits().remove(plane);
+      from.setBattleResult(null);
+      final List<ProTerritory> candidates = otherAttacks.get(plane);
+      candidates.add(from);
+      final Optional<ProTerritory> to = mostImprovedAttack(plane, candidates);
+      to.ifPresent(
+          attack -> {
+            attack.addUnit(plane);
+            attack.setBattleResult(null);
+          });
+      ProLogger.debug(
+          "Spare plane "
+              + plane
+              + " in "
+              + from
+              + " goes to "
+              + to.map(ProTerritory::toString).orElse("no attack"));
+    }
+  }
+
+  private boolean winsWithout(final ProTerritory patd, final Unit plane) {
+    final List<Unit> otherUnits = new ArrayList<>(patd.getUnits());
+    otherUnits.remove(plane);
+    final ProBattleResult without = simulateAttack(patd, otherUnits);
+    return without.getWinPercentage() >= proData.getWinPercentage() && !capturesTooRarely(without);
+  }
+
+  /** The attack that {@code plane} improves most, if any by {@link #MIN_PLANE_GAIN}. */
+  private Optional<ProTerritory> mostImprovedAttack(
+      final Unit plane, final List<ProTerritory> attacks) {
+    ProTerritory mostImproved = null;
+    double maxGain = MIN_PLANE_GAIN;
+    for (final ProTerritory patd : attacks) {
+      if (patd.getBattleResult() == null) {
+        patd.estimateBattleResult(calc, player);
+      }
+      final List<Unit> withPlane = new ArrayList<>(patd.getUnits());
+      withPlane.add(plane);
+      final ProBattleResult with = simulateAttack(patd, withPlane);
+      final double gain = battleWorth(patd, with) - battleWorth(patd, patd.getBattleResult());
+      ProLogger.trace(plane + " adds " + gain + " in " + patd);
+      if (gain >= maxGain && !capturesTooRarely(with)) {
+        maxGain = gain;
+        mostImproved = patd;
+      }
+    }
+    return Optional.ofNullable(mostImproved);
+  }
+
+  /** TUV swing plus, on land, the chance of the capture times what the territory is worth. */
+  private double battleWorth(final ProTerritory patd, final ProBattleResult result) {
+    final Territory t = patd.getTerritory();
+    return result.getTuvSwing()
+        + (t.isWater() ? 0 : tradedTerritoryWorth(t, data) * result.getCapturePercentage() / 100);
+  }
+
+  private ProBattleResult simulateAttack(final ProTerritory patd, final List<Unit> attackers) {
+    return calc.estimateAttackBattleResults(
+        proData,
+        patd.getTerritory(),
+        attackers,
+        patd.getMaxEnemyDefenders(player),
+        patd.getBombardTerritoryMap().keySet());
+  }
+
+  private boolean winsForSure(final ProTerritory patd) {
+    return !patd.isStrafing()
+        && patd.getBattleResult().getCapturePercentage() >= proData.getWinPercentage();
   }
 
   /**
@@ -962,6 +1113,20 @@ public class ProCombatMoveAi {
     }
   }
 
+  /** The enemy threat an attack on {@code t} removes when it wins, times the odds; 0 for Hard. */
+  private double findExpectedThreatRelief(final Territory t, final ProBattleResult result) {
+    if (!proData.isBeta() || ProUtils.isNeutralLand(t)) {
+      return 0;
+    }
+    final double relief =
+        ProThreatUtils.findThreatRelief(
+                proData, player, t, t.getMatches(ProMatches.unitIsEnemyAndNotInfa(player)))
+            * result.getWinPercentage()
+            / 100;
+    ProLogger.debug(t.getName() + ", threatRelief=" + relief);
+    return relief;
+  }
+
   private void removeTerritoriesThatArentWorthAttacking(
       final List<ProTerritory> prioritizedTerritories) {
     ProLogger.info("Remove territories that aren't worth attacking");
@@ -1112,6 +1277,291 @@ public class ProCombatMoveAi {
       }
     }
     return alreadyMovedUnits;
+  }
+
+  /**
+   * Plans again without the {@code guards} that units behind them can replace after combat, and
+   * keeps that plan if its attacks are worth more together. eg: Russia needs the infantry in
+   * Karelia and Eastern Ukraine to attack both Baltic States and Ukraine, and Moscow's infantry can
+   * fill in.
+   *
+   * @return the units still held back as guards
+   */
+  private List<Unit> releaseGuardsThatCostAnAttack(
+      final List<ProTerritory> attackOptions,
+      final List<ProTerritory> beforeWorthCheck,
+      final List<Unit> guards,
+      final Map<Unit, Set<Territory>> moveOptionsBeforeGuards) {
+    final Map<Unit, Set<Territory>> unitMoveMap =
+        territoryManager.getAttackOptions().getUnitMoveMap();
+    final List<Unit> kept = new ArrayList<>();
+    List<ProTerritory> trial;
+    List<Unit> irreplaceable;
+    do {
+      for (final Unit guard : guards) {
+        if (kept.contains(guard)) {
+          unitMoveMap.remove(guard);
+        } else if (moveOptionsBeforeGuards.containsKey(guard)) {
+          unitMoveMap.put(guard, moveOptionsBeforeGuards.get(guard));
+        }
+      }
+      trial = new ArrayList<>(beforeWorthCheck);
+      determineUnitsToAttackWith(trial, kept);
+      irreplaceable = findAttackingGuardsWithoutReplacement(guards);
+      kept.addAll(irreplaceable);
+    } while (!irreplaceable.isEmpty());
+
+    if (totalValue(trial) > totalValue(attackOptions)) {
+      ProLogger.debug("Released guards to save an attack, still held: " + kept);
+      attackOptions.clear();
+      attackOptions.addAll(trial);
+      return kept;
+    }
+    unitMoveMap.keySet().removeAll(guards);
+    determineUnitsToAttackWith(attackOptions, guards);
+    return guards;
+  }
+
+  /**
+   * Plans again without the least valuable attacks while a more valuable one is dropped, and keeps
+   * the plan whose attacks are worth most together. eg: Russia gives up Norway when it needs those
+   * units to take an almost empty Berlin.
+   */
+  private void giveUpCheapAttacksForBetterOnes(
+      final List<ProTerritory> attackOptions,
+      final List<ProTerritory> beforeWorthCheck,
+      final List<Unit> guards) {
+    final List<ProTerritory> candidates = new ArrayList<>(beforeWorthCheck);
+    List<ProTerritory> best = List.copyOf(attackOptions);
+    Optional<ProTerritory> cheapest = findCheapestAttackBelowADroppedOne(candidates, best);
+    if (cheapest.isEmpty()) {
+      return;
+    }
+    while (cheapest.isPresent()) {
+      candidates.remove(cheapest.get());
+      final List<ProTerritory> trial = new ArrayList<>(candidates);
+      determineUnitsToAttackWith(trial, guards);
+      if (totalValue(trial) > totalValue(best)) {
+        ProLogger.debug("Better attacks without " + cheapest.get().getTerritory().getName());
+        best = trial;
+      }
+      cheapest = findCheapestAttackBelowADroppedOne(candidates, best);
+    }
+    attackOptions.clear();
+    attackOptions.addAll(best);
+    determineUnitsToAttackWith(attackOptions, guards);
+  }
+
+  /**
+   * Drops attacks that gain less than the enemy then gains from their planes, which can only land
+   * where its next turn takes them.
+   */
+  private void dropAttacksThatCostTheirPlanes(
+      final List<ProTerritory> attackOptions, final List<Unit> guards) {
+    Optional<ProTerritory> costly = findAttackThatCostsItsPlanes(attackOptions);
+    while (costly.isPresent()) {
+      ProLogger.debug("Removing attack that costs its planes: " + costly.get());
+      attackOptions.remove(costly.get());
+      determineUnitsToAttackWith(attackOptions, guards);
+      costly = findAttackThatCostsItsPlanes(attackOptions);
+    }
+  }
+
+  private Optional<ProTerritory> findAttackThatCostsItsPlanes(
+      final List<ProTerritory> attackOptions) {
+    return attackOptions.stream()
+        .filter(attack -> !attack.isStrafing() && !clearsWayForLanding(attack, attackOptions))
+        .filter(
+            attack ->
+                priceLandings(attack, attack.getUnits()).landingLoss() > 0
+                    && findBestPlanes(attack).worth() <= 0)
+        .findFirst();
+  }
+
+  private void spareStrandedPlanes(final ProTerritory attack) {
+    final PricedAttack best = findBestPlanes(attack);
+    if (!best.attackers().equals(attack.getUnits())) {
+      ProLogger.debug("Spares planes that can't land safely: " + attack + ", " + best.attackers());
+      setAttackers(attack, best.attackers());
+    }
+  }
+
+  /** An attack with what the enemy gains from its planes where they land, already off its worth. */
+  private record PricedAttack(
+      List<Unit> attackers, ProBattleResult result, double landingLoss, double worth) {}
+
+  private PricedAttack priceLandings(final ProTerritory attack, final List<Unit> attackers) {
+    final ProBattleResult result = simulateAttack(attack, attackers);
+    final double landingLoss = findLandingLoss(attack.getTerritory(), result);
+    return new PricedAttack(
+        List.copyOf(attackers),
+        result,
+        landingLoss,
+        battleWorth(attack, result)
+            + findExpectedThreatRelief(attack.getTerritory(), result)
+            - landingLoss);
+  }
+
+  private double findLandingLoss(final Territory battle, final ProBattleResult result) {
+    return planeLandings == null
+        ? 0
+        : planeLandings.findLoss(
+            result.getAverageAttackersRemaining(),
+            battle,
+            findAttackingUnits(territoryManager.getAttackOptions().getTerritoryMap().values()));
+  }
+
+  /** Leaves out planes that can't land safely, or swaps them for idle ones, while that pays off. */
+  private PricedAttack findBestPlanes(final ProTerritory attack) {
+    PricedAttack best = priceLandings(attack, attack.getUnits());
+    if (best.landingLoss() > 0) {
+      ProLogger.debug(
+          attack.getTerritory()
+              + ", worth "
+              + best.worth()
+              + " after a loss of planes where they land of "
+              + best.landingLoss());
+    }
+    while (best.landingLoss() > 0) {
+      final double minWorth = best.worth() + MIN_PLANE_GAIN;
+      final Optional<PricedAttack> better =
+          findOptionsWithOtherPlanes(attack, best.attackers()).stream()
+              .map(attackers -> priceLandings(attack, attackers))
+              .filter(option -> option.result().getWinPercentage() >= proData.getMinWinPercentage())
+              .filter(option -> option.worth() > minWorth)
+              .max(Comparator.comparingDouble(PricedAttack::worth));
+      if (better.isEmpty()) {
+        break;
+      }
+      best = better.get();
+    }
+    return best;
+  }
+
+  private static void setAttackers(final ProTerritory patd, final List<Unit> attackers) {
+    patd.getUnits().clear();
+    patd.addUnits(attackers);
+    patd.setBattleResult(null);
+  }
+
+  private static List<Unit> with(final List<Unit> units, final Collection<Unit> added) {
+    final List<Unit> result = new ArrayList<>(units);
+    result.addAll(added);
+    return result;
+  }
+
+  private static Collection<Unit> oneOfEachType(final Collection<Unit> units) {
+    final Map<UnitType, Unit> byType = new LinkedHashMap<>();
+    units.forEach(unit -> byType.putIfAbsent(unit.getType(), unit));
+    return byType.values();
+  }
+
+  /** The planes that can attack {@code target} and that no attack uses. */
+  private List<Unit> findIdlePlanes(final Territory target, final List<Unit> attackers) {
+    final ProMyMoveOptions attackOptions = territoryManager.getAttackOptions();
+    final Set<Unit> used = findAttackingUnits(attackOptions.getTerritoryMap().values());
+    used.addAll(attackers);
+    return attackOptions.getUnitMoveMap().entrySet().stream()
+        .filter(options -> options.getValue().contains(target))
+        .map(Map.Entry::getKey)
+        .filter(Matches.unitIsAir())
+        .filter(plane -> !used.contains(plane) && canAirSafelyLandAfterAttack(plane, target))
+        .collect(Collectors.toList());
+  }
+
+  private List<List<Unit>> findOptionsWithOtherPlanes(
+      final ProTerritory attack, final List<Unit> attackers) {
+    // Planes in the capital stay: the check that it holds without the attackers counts them
+    final Collection<Unit> idlePlanes =
+        oneOfEachType(
+            CollectionUtils.getMatches(
+                findIdlePlanes(attack.getTerritory(), attackers),
+                plane -> !proData.getUnitTerritory(plane).equals(proData.getMyCapital())));
+    final Collection<Unit> planes =
+        CollectionUtils.getMatches(attackers, Matches.unitIsAir()).stream()
+            .collect(
+                Collectors.toMap(
+                    plane -> List.of(plane.getType(), proData.getUnitTerritory(plane)),
+                    Function.identity(),
+                    (first, second) -> first,
+                    LinkedHashMap::new))
+            .values();
+    final List<List<Unit>> options = new ArrayList<>();
+    for (final Unit plane : planes) {
+      final List<Unit> without = new ArrayList<>(attackers);
+      without.remove(plane);
+      if (!without.isEmpty()) {
+        options.add(without);
+      }
+      idlePlanes.forEach(idle -> options.add(with(without, List.of(idle))));
+    }
+    return options;
+  }
+
+  private boolean clearsWayForLanding(
+      final ProTerritory seaAttack, final List<ProTerritory> attackOptions) {
+    final Set<Territory> neighbors = data.getMap().getNeighbors(seaAttack.getTerritory());
+    return attackOptions.stream()
+        .anyMatch(
+            attack ->
+                !attack.getAmphibAttackMap().isEmpty()
+                    && neighbors.contains(attack.getTerritory()));
+  }
+
+  /**
+   * The least valuable of {@code candidates}, if one worth more is missing from {@code planned}.
+   */
+  static Optional<ProTerritory> findCheapestAttackBelowADroppedOne(
+      final List<ProTerritory> candidates, final List<ProTerritory> planned) {
+    final double bestDroppedValue =
+        candidates.stream()
+            .filter(attack -> !planned.contains(attack))
+            .mapToDouble(ProTerritory::getValue)
+            .max()
+            .orElse(Double.NEGATIVE_INFINITY);
+    return candidates.stream()
+        .min(Comparator.comparingDouble(ProTerritory::getValue))
+        .filter(attack -> attack.getValue() < bestDroppedValue);
+  }
+
+  private static double totalValue(final List<ProTerritory> attacks) {
+    return attacks.stream().mapToDouble(ProTerritory::getValue).sum();
+  }
+
+  /** The guards whose attack leaves their territory empty with no idle land unit to refill it. */
+  private List<Unit> findAttackingGuardsWithoutReplacement(final List<Unit> guards) {
+    final Set<Unit> attacking = new HashSet<>();
+    for (final ProTerritory patd : territoryManager.getAttackOptions().getTerritoryMap().values()) {
+      attacking.addAll(patd.getUnits());
+      attacking.addAll(patd.getAmphibAttackMap().keySet());
+    }
+    final Set<Territory> guarded = new HashSet<>();
+    guards.forEach(guard -> guarded.add(proData.getUnitTerritory(guard)));
+    final Predicate<Unit> isIdleLandUnit =
+        Matches.unitIsOwnedBy(player)
+            .and(Matches.unitIsLand())
+            .and(Matches.unitIsNotInfrastructure())
+            .and(Matches.unitCanMove())
+            .and(u -> !attacking.contains(u));
+    final Set<Unit> replacements = new HashSet<>();
+    final List<Unit> irreplaceable = new ArrayList<>();
+    for (final Unit guard : guards) {
+      final Territory t = proData.getUnitTerritory(guard);
+      if (!attacking.contains(guard) || t.anyUnitsMatch(isIdleLandUnit)) {
+        continue;
+      }
+      final Optional<Unit> replacement =
+          data
+              .getMap()
+              .getNeighbors(t, ProMatches.territoryCanMoveLandUnits(player, false))
+              .stream()
+              .filter(neighbor -> !guarded.contains(neighbor))
+              .flatMap(neighbor -> neighbor.getMatches(isIdleLandUnit).stream())
+              .filter(u -> !replacements.contains(u))
+              .findFirst();
+      replacement.ifPresentOrElse(replacements::add, () -> irreplaceable.add(guard));
+    }
+    return irreplaceable;
   }
 
   private void removeTerritoriesWhereTransportsAreExposed() {
@@ -1428,6 +1878,9 @@ public class ProCombatMoveAi {
     while (true) {
       Map<Unit, Set<Territory>> sortedUnitAttackOptions =
           tryToAttackTerritories(prioritizedTerritories, alreadyMovedUnits, prevAmphibAssignments);
+      if (proData.isBeta()) {
+        reassignSparePlanes(prioritizedTerritories);
+      }
 
       // Clear bombers
       attackMap.values().forEach(proTerritory -> proTerritory.getBombers().clear());
@@ -1448,6 +1901,7 @@ public class ProCombatMoveAi {
           ProSortMoveOptionsUtils.sortUnitNeededOptionsThenAttack(
               proData, player, sortedUnitAttackOptions, attackMap, calc);
       final List<Unit> addedUnits = new ArrayList<>();
+      final List<Unit> idlePlanes = new ArrayList<>();
 
       // Set air units in any territory with no AA (don't move planes to empty territories)
       for (final Unit unit : sortedUnitAttackOptions.keySet()) {
@@ -1457,7 +1911,7 @@ public class ProCombatMoveAi {
         }
         Territory minWinTerritory = null;
         double minWinPercentage = Double.MAX_VALUE;
-        final List<ProTerritory> unsure = new ArrayList<>();
+        final List<ProTerritory> candidates = new ArrayList<>();
         for (final Territory t : sortedUnitAttackOptions.get(unit)) {
           final ProTerritory patd = attackMap.get(t);
 
@@ -1470,7 +1924,7 @@ public class ProCombatMoveAi {
           }
           final ProBattleResult result = getOrEstimateBattleResult(patd);
           if (proData.isBeta() && canAirTipAttack(t, patd)) {
-            unsure.add(patd);
+            candidates.add(patd);
           }
           if (result.getWinPercentage() < minWinPercentage
               || (!result.isHasLandUnitRemaining() && minWinTerritory == null)) {
@@ -1485,7 +1939,14 @@ public class ProCombatMoveAi {
             }
           }
         }
-        final Territory target = airTarget(unsure, minWinTerritory);
+        Territory target = airTarget(candidates, minWinTerritory);
+        if (proData.isBeta() && target != null && winsForSure(attackMap.get(target))) {
+          target =
+              mostImprovedAttack(unit, candidates).map(ProTerritory::getTerritory).orElse(null);
+          if (target == null) {
+            idlePlanes.add(unit);
+          }
+        }
         if (target != null) {
           attackMap.get(target).setBattleResult(null);
           attackMap.get(target).addUnit(unit);
@@ -1493,6 +1954,7 @@ public class ProCombatMoveAi {
         }
       }
       sortedUnitAttackOptions.keySet().removeAll(addedUnits);
+      sortedUnitAttackOptions.keySet().removeAll(idlePlanes);
 
       // Re-sort attack options
       sortedUnitAttackOptions =
@@ -1653,7 +2115,7 @@ public class ProCombatMoveAi {
         }
         final double attackValue =
             ProScoring.attackValue(
-                result.getTuvSwing(),
+                result.getTuvSwing() + findExpectedThreatRelief(t, result),
                 isFfa,
                 territoryValue,
                 result.getWinPercentage(),
@@ -1924,6 +2386,8 @@ public class ProCombatMoveAi {
       if (!ProSeaBlockerUtils.canUnloadAt(data, enemyTransports, target, blocks)) {
         continue;
       }
+      // Differs per target: releasing a ship can leave an attack without units
+      final Set<Territory> attacked = attackedTerritories();
       // A warship that isn't attacking can already block: non-combat move will use it
       boolean freeBlocker = false;
       Unit bestShip = null;
@@ -1935,7 +2399,7 @@ public class ProCombatMoveAi {
         }
         for (final Unit u : z.getMatches(warship)) {
           final Optional<Territory> blockZone =
-              findBlockZone(enemyTransports, target, blocks, z, u);
+              findBlockZone(enemyTransports, target, blocks, attacked, z, u);
           if (blockZone.isEmpty()) {
             continue;
           }
@@ -2029,13 +2493,14 @@ public class ProCombatMoveAi {
       final Map<Unit, Territory> enemyTransports,
       final Territory target,
       final Set<Territory> blocks,
+      final Set<Territory> attacked,
       final Territory from,
       final Unit ship) {
     for (final Territory z :
         ProSeaBlockerUtils.seaZonesInReach(data, player, from, ship.getMovementLeft().intValue())) {
       if (enemyTransports.containsValue(z)
           || z.anyUnitsMatch(Matches.enemyUnit(player))
-          || ProSeaBlockerUtils.enemyCanAttack(player, z, attackedTerritories())) {
+          || ProSeaBlockerUtils.enemyCanAttack(player, z, attacked)) {
         continue;
       }
       final Set<Territory> withZone = new HashSet<>(blocks);
@@ -2073,13 +2538,15 @@ public class ProCombatMoveAi {
     for (final Territory t : bomberTargetTerritories) {
       if (raidTargetState(t.getMatches(bombingTargetMatch), t) != RaidTargetState.PRODUCING
           || t.anyUnitsMatch(Matches.unitIsAaForBombingThisUnitOnly())
-          || !canAirSafelyLandAfterAttack(bomber, t)) {
+          || !isWorthRaiding(bomber, t)) {
         continue;
       }
-      // a raid does at most the territory's production; assume 3 per bomber already raiding it
+      // a raid does at most the territory's production; assume as much per bomber already on it
       final int damage =
           Math.min(
-              3, TerritoryAttachment.getProduction(t) - 3 * attackMap.get(t).getBombers().size());
+              RAID_DAMAGE,
+              TerritoryAttachment.getProduction(t)
+                  - RAID_DAMAGE * attackMap.get(t).getBombers().size());
       if (damage > maxDamage) {
         maxDamage = damage;
         raidTerritory = t;
@@ -2126,6 +2593,17 @@ public class ProCombatMoveAi {
             + with.getWinPercentage()
             + " -> "
             + without.getWinPercentage());
+  }
+
+  private boolean isWorthRaiding(final Unit bomber, final Territory t) {
+    return canAirSafelyLandAfterAttack(bomber, t)
+        && (planeLandings == null
+            || planeLandings.findLoss(
+                    List.of(bomber),
+                    t,
+                    findAttackingUnits(
+                        territoryManager.getAttackOptions().getTerritoryMap().values()))
+                <= RAID_DAMAGE);
   }
 
   /**
@@ -2189,7 +2667,7 @@ public class ProCombatMoveAi {
       final List<Unit> targetUnits = t.getMatches(bombingTargetMatch);
       final RaidTargetState targetState = raidTargetState(targetUnits, t);
       if ((targetState == RaidTargetState.PRODUCING || targetState == RaidTargetState.IDLE_FACTORY)
-          && canAirSafelyLandAfterAttack(bomber, t)) {
+          && isWorthRaiding(bomber, t)) {
         final int noAaBombingDefense =
             t.anyUnitsMatch(Matches.unitIsAaForBombingThisUnitOnly()) ? 0 : 1;
         int maxDamageProduction = TerritoryAttachment.getProduction(t);
@@ -2569,8 +3047,15 @@ public class ProCombatMoveAi {
                 final Set<Territory> territoriesCanLoadFrom =
                     proTransportData.getTransportMap().get(t);
                 final List<Unit> amphibUnitsToAdd =
-                    ProTransportUtils.getUnitsToTransportFromTerritories(
-                        player, transport, territoriesCanLoadFrom, alreadyAttackedWithUnits);
+                    proData.isBeta() && isLostEmptyLand(patd)
+                        ? ProTransportUtils.getCheapestUnitToCapture(
+                            proData,
+                            player,
+                            transport,
+                            territoriesCanLoadFrom,
+                            alreadyAttackedWithUnits)
+                        : ProTransportUtils.getUnitsToTransportFromTerritories(
+                            player, transport, territoriesCanLoadFrom, alreadyAttackedWithUnits);
                 if (amphibUnitsToAdd.isEmpty()) {
                   continue;
                 }
@@ -2749,6 +3234,13 @@ public class ProCombatMoveAi {
       }
     }
     return attackOptions;
+  }
+
+  /** Whether nothing defends the target and the enemy retakes it: units landed there are lost. */
+  private boolean isLostEmptyLand(final ProTerritory patd) {
+    return !patd.isCanHold()
+        && patd.getMaxEnemyDefenders(player).stream()
+            .noneMatch(ProMatches.unitIsEnemyAndNotInfa(player));
   }
 
   private void removeAttacksUntilCapitalCanBeHeld(
@@ -3047,6 +3539,145 @@ public class ProCombatMoveAi {
           "  --- Enemy Counter Bombard Units ---",
           attackEntry.getValue().getMaxEnemyBombardUnits());
     }
+  }
+
+  /**
+   * Sends idle planes on a carrier to a battle on the coast beside it. They return to the carrier,
+   * or to land, since only planes that can reach land have the attack among their options.
+   */
+  private void sendIdlePlanesFromCarriers() {
+    joinSafeBattles(
+        territoryManager.getAttackOptions().getTerritoryMap().values(),
+        battle -> {
+          final Territory t = battle.getTerritory();
+          final Set<Territory> zones = data.getMap().getNeighbors(t, Matches.territoryIsWater());
+          return CollectionUtils.getMatches(
+              findIdlePlanes(t, battle.getUnits()),
+              plane -> zones.contains(proData.getUnitTerritory(plane)));
+        },
+        data,
+        player);
+  }
+
+  /**
+   * Sends planes that {@code plan} leaves idle to a battle from which they can still fly on to
+   * their place in {@code landings}, where the noncombat move wants them.
+   */
+  void sendIdlePlanesOnTheWay(
+      final Map<Territory, ProTerritory> plan,
+      final Map<Unit, Territory> landings,
+      final GameData data,
+      final GamePlayer player) {
+    joinSafeBattles(
+        plan.values(),
+        battle -> {
+          final Set<Unit> used = findAttackingUnits(plan.values());
+          return CollectionUtils.getMatches(
+              landings.keySet(),
+              plane ->
+                  !used.contains(plane)
+                      // It would take paratroopers along
+                      && !Matches.unitIsAirTransport().test(plane)
+                      && canFlyBy(plane, battle.getTerritory(), landings.get(plane)));
+        },
+        data,
+        player);
+  }
+
+  private boolean canFlyBy(final Unit plane, final Territory battle, final Territory landing) {
+    final int toBattle =
+        data.getMap()
+            .getDistanceIgnoreEndForCondition(
+                proData.getUnitTerritory(plane),
+                battle,
+                ProMatches.territoryCanMoveAirUnitsAndNoAa(data, player, true));
+    final int toLanding =
+        data.getMap()
+            .getDistanceIgnoreEndForCondition(
+                battle, landing, ProMatches.territoryCanMoveAirUnitsAndNoAa(data, player, false));
+    return toBattle >= 0
+        && toLanding >= 0
+        && toBattle + toLanding <= plane.getMovementLeft().intValue();
+  }
+
+  /**
+   * Adds idle planes to planned land battles that are no risk for them, most doubtful battle first,
+   * so that bad dice cost less.
+   */
+  @VisibleForTesting
+  void joinSafeBattles(
+      final Collection<ProTerritory> attacks,
+      final Function<ProTerritory, List<Unit>> findIdlePlanes,
+      final GameData data,
+      final GamePlayer player) {
+    this.data = data;
+    this.player = player;
+    final List<ProTerritory> battles =
+        CollectionUtils.getMatches(
+            attacks,
+            patd ->
+                !patd.getTerritory().isWater()
+                    && patd.getUnits().stream().anyMatch(Matches.unitIsLand())
+                    && hasDefendersWithoutAa(patd)
+                    && !canBeDisturbed(patd)
+                    && !isSettled(patd, patd.getUnits()));
+    battles.sort(
+        Comparator.comparingDouble(
+            patd -> simulateAttack(patd, patd.getUnits()).getCapturePercentage()));
+    for (final ProTerritory battle : battles) {
+      final List<Unit> idlePlanes = findIdlePlanes.apply(battle);
+      idlePlanes.sort(Comparator.comparingInt(plane -> proData.getUnitValue(plane.getType())));
+      final List<Unit> joining = new ArrayList<>();
+      boolean isSafe = false;
+      for (final Unit plane : idlePlanes) {
+        joining.add(plane);
+        isSafe = isSafeForPlanes(battle, joining);
+        if (isSafe && isSettled(battle, with(battle.getUnits(), joining))) {
+          break;
+        }
+      }
+      if (isSafe) {
+        ProLogger.debug("Idle planes " + joining + " join the attack on " + battle);
+        battle.addUnits(joining);
+        battle.setBattleResult(null);
+      }
+    }
+  }
+
+  /** Whether the enemy can scramble to the battle, or a sea battle decides if its units land. */
+  private boolean canBeDisturbed(final ProTerritory patd) {
+    final Set<Territory> places = new HashSet<>(patd.getTransportTerritoryMap().values());
+    if (places.stream().anyMatch(Matches.territoryHasEnemyUnits(player))) {
+      return true;
+    }
+    places.add(patd.getTerritory());
+    return Properties.getScrambleRulesInEffect(data.getProperties())
+        && !new ScrambleLogic(data, player, places)
+            .getUnitsThatCanScrambleByDestination()
+            .isEmpty();
+  }
+
+  /** Whether more planes would hardly add to the chance to capture. */
+  private boolean isSettled(final ProTerritory battle, final List<Unit> attackers) {
+    return ProBattleUtils.checkForOverwhelmingWin(
+            battle.getTerritory(), attackers, battle.getMaxEnemyDefenders(player))
+        && simulateAttack(battle, attackers).getCapturePercentage() >= MIN_SAFE_CAPTURE;
+  }
+
+  /**
+   * Whether land units cheaper than all of {@code planes}, sorted by value, take every hit. The AI
+   * loses a plane rather than its last land unit, so that is as likely as a capture.
+   */
+  private boolean isSafeForPlanes(final ProTerritory battle, final List<Unit> planes) {
+    final int planeValue = proData.getUnitValue(planes.get(0).getType());
+    final List<Unit> attackers =
+        CollectionUtils.getMatches(
+            battle.getUnits(),
+            unit ->
+                Matches.unitIsAir().test(unit)
+                    || proData.getUnitValue(unit.getType()) < planeValue);
+    return simulateAttack(battle, with(attackers, planes)).getCapturePercentage()
+        >= MIN_SAFE_CAPTURE;
   }
 
   private static List<Territory> getTerritories(final List<ProTerritory> attacks) {

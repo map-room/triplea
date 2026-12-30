@@ -6,6 +6,7 @@ import games.strategy.engine.data.GameDataEvent;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.GameSequence;
 import games.strategy.engine.data.GameStep;
+import games.strategy.engine.framework.save.game.GameDataWriter;
 import games.strategy.engine.history.EventChild;
 import games.strategy.engine.message.RemoteName;
 import games.strategy.engine.player.Player;
@@ -15,10 +16,9 @@ import games.strategy.engine.random.RemoteRandom;
 import games.strategy.net.INode;
 import games.strategy.net.Messengers;
 import games.strategy.triplea.delegate.EndRoundDelegate;
+import games.strategy.triplea.delegate.PurchaseDelegate;
 import games.strategy.triplea.delegate.battle.casualty.CasualtySelector;
 import java.io.IOException;
-import java.io.OutputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
@@ -77,6 +77,9 @@ public class ClientGame extends AbstractGame {
               final int round,
               final String displayName,
               final boolean loadedFromSavedGame) {
+            if (!loadedFromSavedGame) {
+              dropPendingPurchase();
+            }
             // we want to skip the first iteration, since that simply advances us to step 0
             if (firstRun) {
               firstRun = false;
@@ -112,6 +115,17 @@ public class ClientGame extends AbstractGame {
             return step.getName().equals(stepName)
                 && Objects.equals(step.getPlayerId(), player)
                 && step.getDelegate().getName().equals(delegateName);
+          }
+
+          /**
+           * Only the host ends delegates, so without this a purchase restored from a save game
+           * would be offered to the next player that purchases on this client.
+           */
+          private void dropPendingPurchase() {
+            if (gameData.getSequence().getStep().getDelegate()
+                instanceof PurchaseDelegate purchaseDelegate) {
+              purchaseDelegate.setPendingProductionRules(null);
+            }
           }
 
           @Override
@@ -227,17 +241,17 @@ public class ClientGame extends AbstractGame {
   }
 
   @Override
-  public void saveGame(final Path f) {
+  public void saveGame(final Path f) throws IOException {
     final byte[] bytes = getSavedGame();
-    try (OutputStream fout = Files.newOutputStream(f)) {
-      fout.write(bytes);
-    } catch (final IOException e) {
-      throw new IllegalStateException(e);
+    // hosts on older versions send nothing when they can't save
+    if (bytes.length == 0) {
+      throw new IOException("The host could not save the game. Please try again in a moment.");
     }
+    GameDataWriter.writeToFile(f, out -> out.write(bytes));
   }
 
   @Override
-  public void saveGameForOtherPlayers(final Path f) {
+  public void saveGameForOtherPlayers(final Path f) throws IOException {
     // the host sends the game in the binary format
     saveGame(f);
   }

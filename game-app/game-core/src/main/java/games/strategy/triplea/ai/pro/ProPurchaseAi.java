@@ -3,6 +3,7 @@ package games.strategy.triplea.ai.pro;
 import static games.strategy.triplea.ai.pro.util.ProUtils.summarizeUnits;
 
 import games.strategy.engine.data.GameData;
+import games.strategy.engine.data.GameMap;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.GameState;
 import games.strategy.engine.data.ProductionRule;
@@ -11,6 +12,7 @@ import games.strategy.engine.data.Resource;
 import games.strategy.engine.data.Route;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.data.UnitType;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.Properties;
 import games.strategy.triplea.UnitUtils;
@@ -36,6 +38,8 @@ import games.strategy.triplea.ai.pro.util.ProTerritoryValueUtils;
 import games.strategy.triplea.ai.pro.util.ProTransportUtils;
 import games.strategy.triplea.ai.pro.util.ProUtils;
 import games.strategy.triplea.attachments.TerritoryAttachment;
+import games.strategy.triplea.attachments.UnitAttachment;
+import games.strategy.triplea.attachments.UnitSupportAttachment;
 import games.strategy.triplea.delegate.AbstractEndTurnDelegate;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.data.PlaceableUnits;
@@ -55,6 +59,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 import org.triplea.java.collections.CollectionUtils;
 import org.triplea.java.collections.IntegerMap;
 
@@ -75,13 +80,17 @@ class ProPurchaseAi {
   private static final int CLOCK_HORIZON = 10;
   // A shorter enemy clock on my capital than mine on theirs forces its defence only up to this.
   private static final int COOKED_HORIZON = 4;
+  // Turns of sailing within which a fleet can fight for my capital's waters.
+  private static final int NAVAL_RACE_TURNS = 3;
+  // Enemy land units at most this many territories from my capital, by land, make a land front.
+  private static final int LAND_FRONT_DISTANCE = 3;
+  // Fighters a player with a land front wants for its trades; it never buys more for them.
+  private static final int TRADE_FIGHTERS = 1;
+  // Units an attack-support unit must be left to accompany, so that stacks stay mostly fodder.
+  private static final int MIN_SUPPORTED_STACK = 4;
 
-  /** Which turn's slots a factory purchase checks the PUs against. */
-  private enum SlotHorizon {
-    THIS_TURN,
-    // Only buys when next turn's slots can't absorb the PUs.
-    NEXT_TURN
-  }
+  // A new factory must serve an army that takes the full ones at least this many turns to replace.
+  private static final int TURNS_TO_REPLACE_AN_ARMY = 2;
 
   private final AbstractProAi ai;
   private final ProOddsCalculator calc;
@@ -280,7 +289,7 @@ class ProPurchaseAi {
       purchaseUnitsWithRemainingProduction(
           purchaseTerritories, purchaseOptions.getLandOptions(), purchaseOptions.getAirOptions());
       upgradeUnitsWithRemainingPUs(
-          purchaseTerritories, purchaseOptions, purchaseOptions.getAirOptions());
+          purchaseTerritories, purchaseOptions, purchaseOptions.getAirOptions(), List.of());
 
       // Check if no remaining PUs or no unit built this iteration
       final int numUnits =
@@ -344,24 +353,32 @@ class ProPurchaseAi {
    * Buys the cheapest defence at the capital when the enemies' kill-strike clock on it reads 2 or
    * less, or beats my own fastest clock on an enemy capital and reads at most {@link
    * #COOKED_HORIZON}: enough that no round before my strike (between 2 and {@link #COOKED_HORIZON}
-   * rounds out) is a kill, assuming the best defensive buy there on every later turn.
+   * rounds out) is a kill, assuming the best defensive buy there on every later turn. Returns false
+   * if I don't hold a capital to buy for, or it still needs more than could be bought.
    */
-  private void purchaseCapitalDefenceIfCooked(
+  private boolean purchaseCapitalDefenceIfCooked(
       final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
       final ProPurchaseOptionMap purchaseOptions) {
     final Territory capital = proData.getMyCapital();
     if (capital == null || !capital.isOwnedBy(player)) {
-      return;
+      return false;
     }
     final ProPurchaseTerritory ppt = purchaseTerritories.get(capital);
     if (ppt == null) {
-      return;
+      return false;
     }
-    final ProPlaceTerritory place = ppt.getCanPlaceTerritories().getFirst();
+    final ProPlaceTerritory place =
+        ppt.getCanPlaceTerritories().stream()
+            .filter(p -> p.getTerritory().equals(capital))
+            .findFirst()
+            .orElse(null);
+    if (place == null) {
+      return false;
+    }
     final List<GamePlayer> enemies = ProUtils.getEnemyPlayers(player);
     final int theirClock = ProClockUtils.timeToKill(data, enemies, capital, false, CLOCK_HORIZON);
     if (theirClock > COOKED_HORIZON) {
-      return;
+      return true;
     }
     final List<GamePlayer> alliance = new ArrayList<>(ProUtils.getAlliedPlayersInTurnOrder(player));
     if (!alliance.contains(player)) {
@@ -374,7 +391,7 @@ class ProPurchaseAi {
               myClock, ProClockUtils.timeToKill(data, alliance, enemyCapital, true, CLOCK_HORIZON));
     }
     if (theirClock > 2 && theirClock >= myClock) {
-      return;
+      return true;
     }
     final int rounds = Math.max(2, Math.min(myClock, COOKED_HORIZON));
     double deficit = ProClockUtils.defenceDeficit(data, enemies, capital, rounds);
@@ -383,12 +400,12 @@ class ProPurchaseAi {
           2.0 * u.getUnitAttachment().getHitPoints() + u.getUnitAttachment().getDefense(player);
     }
     if (deficit <= 0) {
-      return;
+      return true;
     }
     final Optional<ProPurchaseOption> best =
         findCheapestDefence(ppt, purchaseTerritories, purchaseOptions);
     if (best.isEmpty()) {
-      return;
+      return false;
     }
     final double strength = 2.0 * best.get().getHitPoints() + best.get().getDefense();
     int bought = 0;
@@ -408,10 +425,8 @@ class ProPurchaseAi {
             bought,
             best.get().getUnitType().getName(),
             capital.getName()));
-    if (deficit > 0) {
-      // That unit can't be bought any more, eg: it reached its build limit; try the next best
-      purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
-    }
+    // If that unit can't be bought any more, eg: it reached its build limit, try the next best
+    return deficit <= 0 || purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
   }
 
   /** The land unit with the most defence for its cost that can still be bought and placed there. */
@@ -460,16 +475,7 @@ class ProPurchaseAi {
       while (true) {
         final Optional<ProPurchaseOption> best =
             findCheapestDefence(ppt, purchaseTerritories, purchaseOptions);
-        if (best.isEmpty()) {
-          break;
-        }
-        final List<Unit> defenders = new ArrayList<>(place.getDefendingUnits());
-        defenders.addAll(place.getPlaceUnits());
-        if (!ProCaptureChainUtils.needsDefence(
-            proData,
-            t,
-            chains.runAndLog(
-                proData, calc, territoryManager.getEnemyAttackOptions(), t, defenders))) {
+        if (best.isEmpty() || !fallsToCombinedAttacks(place)) {
           break;
         }
         final List<Unit> units = best.get().createTempUnits();
@@ -484,6 +490,139 @@ class ProPurchaseAi {
                 player.getName(), ProUtils.summarizeUnits(bought), t.getName()));
       }
     }
+  }
+
+  private boolean fallsToCombinedAttacks(final ProPlaceTerritory place) {
+    final Territory t = place.getTerritory();
+    return ProCaptureChainUtils.needsDefence(
+        proData,
+        t,
+        chains.runAndLog(
+            proData,
+            calc,
+            territoryManager.getEnemyAttackOptions(),
+            t,
+            defendersIncludingBought(place)));
+  }
+
+  /**
+   * Buys a player with a land front its fighter for trading territories: it adds its attack to a
+   * small attack every turn, and isn't left behind for the counter-attack. Runs after the defence
+   * purchases, so it only spends what they left, and only if my capital holds with what they
+   * bought. It counts my fighters everywhere, so one out of reach can't make it buy another each
+   * turn.
+   */
+  private void purchaseTradeFighter(
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final List<ProPurchaseOption> airOptions) {
+    final Territory capital = proData.getMyCapital();
+    final Collection<Territory> front = landFront(data.getMap(), player, capital);
+    final List<Unit> myUnits = new ArrayList<>(player.getUnits());
+    myUnits.addAll(placedUnits(purchaseTerritories));
+    for (final Territory t : data.getMap().getTerritories()) {
+      myUnits.addAll(t.getMatches(Matches.unitIsOwnedBy(player)));
+    }
+    final int fighters = CollectionUtils.countMatches(myUnits, this::isFighter);
+    if (front.isEmpty() || fighters >= TRADE_FIGHTERS) {
+      return;
+    }
+
+    final List<ProPlaceTerritory> notHeld =
+        prioritizeTerritoriesToDefend(purchaseTerritories, true);
+    final List<ProPlaceTerritory> held = new ArrayList<>();
+    for (final ProPurchaseTerritory ppt : purchaseTerritories.values()) {
+      final ProPlaceTerritory place = ppt.getCanPlaceTerritories().getFirst();
+      if (place.isCanHold() && !notHeld.contains(place) && !fallsToCombinedAttacks(place)) {
+        held.add(place);
+      }
+    }
+    if (held.stream().noneMatch(place -> place.getTerritory().equals(capital))) {
+      return;
+    }
+
+    // Safest first, then the closest to the action
+    held.sort(
+        Comparator.comparingDouble(
+                (ProPlaceTerritory p) -> p.getMinBattleResult().getWinPercentage())
+            .thenComparing(
+                Comparator.comparingDouble(ProPlaceTerritory::getStrategicValue).reversed()));
+    for (final ProPlaceTerritory place : held) {
+      final Territory t = place.getTerritory();
+      final int flightToFront =
+          front.stream()
+              .mapToInt(
+                  target ->
+                      data.getMap()
+                          .getDistanceIgnoreEndForCondition(
+                              t,
+                              target,
+                              ProMatches.territoryCanMoveAirUnitsAndNoAa(data, player, true)))
+              .filter(distance -> distance > 0)
+              .min()
+              .orElse(Integer.MAX_VALUE);
+      final List<ProPurchaseOption> options =
+          ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
+              proData, player, airOptions, t, isBid);
+      ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
+          proData,
+          player,
+          startOfTurnData,
+          options,
+          resourceTracker,
+          purchaseTerritories.get(t).getRemainingUnitProduction(),
+          List.of(),
+          purchaseTerritories,
+          0,
+          t);
+      final Optional<ProPurchaseOption> fighter = bestTradeFighter(options, flightToFront);
+      if (fighter.isPresent()) {
+        resourceTracker.purchase(fighter.get());
+        addUnitsToPlace(place, fighter.get().createTempUnits());
+        ProLogger.info(
+            String.format(
+                "%s: bought %s in %s for land trades",
+                player.getName(), fighter.get().getUnitType().getName(), t.getName()));
+        return;
+      }
+    }
+  }
+
+  /**
+   * Enemy land with units that can walk to {@code capital}, at most {@link #LAND_FRONT_DISTANCE}
+   * away. Neutral land is no front and no way through, so the UK has none beside neutral Eire.
+   */
+  static Collection<Territory> landFront(
+      final GameMap map, final GamePlayer player, final Territory capital) {
+    final Predicate<Territory> isWarPath =
+        ProMatches.territoryCanPotentiallyMoveLandUnits(player)
+            .and(t -> !ProUtils.isNeutralLand(t));
+    final Predicate<Unit> isMobileEnemy =
+        ProMatches.unitIsEnemyAndNotInfa(player)
+            .and(Matches.unitIsLand())
+            .and(Matches.unitCanMove());
+    return CollectionUtils.getMatches(
+        map.getNeighbors(capital, LAND_FRONT_DISTANCE, isWarPath),
+        Matches.isTerritoryEnemy(player).and(t -> t.anyUnitsMatch(isMobileEnemy)));
+  }
+
+  /** The owned counterpart of {@link #withoutBomberLikeAir}, without unarmed planes. */
+  private boolean isFighter(final Unit unit) {
+    final UnitAttachment attachment = unit.getUnitAttachment();
+    return attachment.isAir()
+        && attachment.getAttack(player) > 0
+        && attachment.getDefense(player) >= attachment.getAttack(player);
+  }
+
+  /**
+   * The reusable fighter with the most attack per PU that can attack {@code flightToFront}
+   * territories away and fly back. Rules that give several units at once don't count.
+   */
+  static Optional<ProPurchaseOption> bestTradeFighter(
+      final List<ProPurchaseOption> airOptions, final int flightToFront) {
+    return withoutBomberLikeAir(airOptions).stream()
+        .filter(o -> !o.isSingleUse() && o.getQuantity() == 1 && o.getCost() > 0)
+        .filter(o -> o.getAttack() > 0 && o.getMovement() / 2 >= flightToFront)
+        .max(Comparator.comparingDouble(o -> o.getAttack() / o.getCost()));
   }
 
   private static void reserveSlots(
@@ -512,6 +651,7 @@ class ProPurchaseAi {
     setGameDataAndPlayerFromProData();
     this.startOfTurnData = startOfTurnData;
     resourceTracker = ai.createResourceTracker(player, data);
+    final int startingPus = resourceTracker.getRemainingPUs(data);
     territoryManager = new ProTerritoryManager(calc, proData);
     chains.clear();
     isBid = false;
@@ -553,8 +693,27 @@ class ProPurchaseAi {
     findDefendersInPlaceTerritories(purchaseTerritories);
 
     // A cooked capital buys first, so other defenders can't spend the PUs its defence needs.
-    if (proData.isBeta()) {
-      purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
+    final boolean capitalBeatsClock =
+        proData.isBeta() && purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
+
+    findStrategicValues(purchaseTerritories);
+
+    final Territory capital = proData.getMyCapital();
+    if (proData.isBeta()
+        && capital != null
+        && capital.isOwnedBy(player)
+        && !canReachEnemyByLand(Set.of(capital))) {
+      // Ships bought now come too late for a landing that is already in reach.
+      purchaseCapitalDefenceAgainstLanding(capital, purchaseTerritories, purchaseOptions);
+      // An island that depends on its garrison has already lost the sea, so the fleet comes before
+      // other garrisons.
+      purchaseFleetFirst(capital, purchaseTerritories, purchaseOptions);
+      // Troops that wait for transports threaten nobody, so their transports come before other
+      // garrisons and more land units.
+      if (hasStrandedTroops(capital, purchaseTerritories, 0)) {
+        purchaseSeaAndAmphibUnits(
+            purchaseTerritories, prioritizeSeaTerritories(purchaseTerritories), purchaseOptions);
+      }
     }
 
     // Prioritize land territories that need defended and purchase additional defenders
@@ -571,7 +730,9 @@ class ProPurchaseAi {
       purchaseDefenceAgainstCombinedAttacks(purchaseTerritories, purchaseOptions);
     }
 
-    findStrategicValues(purchaseTerritories);
+    if (capitalBeatsClock) {
+      purchaseTradeFighter(purchaseTerritories, purchaseOptions.getAirOptions());
+    }
 
     // Prioritize land place options purchase AA then land units
     final List<ProPlaceTerritory> prioritizedLandTerritories =
@@ -598,8 +759,7 @@ class ProPurchaseAi {
         purchaseTerritories,
         prioritizedLandTerritories,
         purchaseOptions,
-        false,
-        SlotHorizon.THIS_TURN);
+        false);
 
     // Prioritize sea place options and purchase units
     final List<ProPlaceTerritory> prioritizedSeaTerritories =
@@ -617,27 +777,36 @@ class ProPurchaseAi {
       purchaseUnitsWithRemainingProduction(
           purchaseTerritories, purchaseOptions.getLandOptions(), leftoverAirOptions);
 
-      // Beta puts next turn's slots ahead of this turn's firepower upgrades.
+      List<UnitType> swappedInSupport = List.of();
       if (proData.isBeta()) {
+        // One factory a turn: the one bought before the ships adds slots already
+        if (factoryPurchaseTerritories.isEmpty()
+            && slotsKeepLimitingTheBuy(purchaseTerritories, startingPus)) {
+          purchaseFactory(
+              factoryPurchaseTerritories,
+              purchaseTerritories,
+              landPlaces(purchaseTerritories),
+              purchaseOptions,
+              true);
+        }
+        swappedInSupport =
+            addAttackSupport(prioritizedLandTerritories, purchaseTerritories, purchaseOptions)
+                .stream()
+                .toList();
+      }
+
+      upgradeUnitsWithRemainingPUs(
+          purchaseTerritories, purchaseOptions, leftoverAirOptions, swappedInSupport);
+
+      // Try to purchase land/sea factory with extra PUs
+      if (!proData.isBeta()) {
         purchaseFactory(
             factoryPurchaseTerritories,
             purchaseTerritories,
             prioritizedLandTerritories,
             purchaseOptions,
-            true,
-            SlotHorizon.NEXT_TURN);
+            true);
       }
-
-      upgradeUnitsWithRemainingPUs(purchaseTerritories, purchaseOptions, leftoverAirOptions);
-
-      // Try to purchase land/sea factory with extra PUs
-      purchaseFactory(
-          factoryPurchaseTerritories,
-          purchaseTerritories,
-          prioritizedLandTerritories,
-          purchaseOptions,
-          true,
-          SlotHorizon.THIS_TURN);
     }
 
     // Add factory purchase territory to list
@@ -667,13 +836,234 @@ class ProPurchaseAi {
     return airOptions.stream().filter(ppo -> ppo.getDefense() >= ppo.getAttack()).toList();
   }
 
+  /** Buys defenders for a capital that the enemy's next landing would likely take. */
+  private void purchaseCapitalDefenceAgainstLanding(
+      final Territory capital,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final ProPurchaseOptionMap purchaseOptions) {
+    final ProTerritory attack = territoryManager.getEnemyAttackOptions().getMax(capital);
+    if (attack == null || attack.getMaxAmphibUnits().isEmpty()) {
+      return;
+    }
+    final List<ProPlaceTerritory> fallingCapital =
+        prioritizeTerritoriesToDefend(purchaseTerritories, true).stream()
+            .filter(place -> place.getTerritory().equals(capital))
+            .filter(
+                place ->
+                    place.getMinBattleResult().getWinPercentage()
+                        > 100 - proData.getWinPercentage())
+            .toList();
+    purchaseDefenders(
+        purchaseTerritories,
+        fallingCapital,
+        purchaseOptions.getLandFodderOptions(),
+        purchaseOptions.getLandZeroMoveOptions(),
+        purchaseOptions.getAirOptions(),
+        true);
+  }
+
+  /**
+   * Buys warships before land units while the capital can only be attacked from the sea, until the
+   * fleet and planes near it beat the strongest enemy fleet in reach plus one more build of its
+   * owner. An enemy that spends its PUs elsewhere is cheaper to stay ahead of, which leaves more
+   * for land units.
+   */
+  private void purchaseFleetFirst(
+      final Territory capital,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final ProPurchaseOptionMap purchaseOptions) {
+    if (resourceTracker.isEmpty()) {
+      return;
+    }
+    final Set<Territory> homeWaters =
+        data.getMap().getNeighbors(capital, Matches.territoryIsWater());
+    final Predicate<Unit> warship = Matches.unitIsSea().and(Matches.unitIsNotSeaTransport());
+    final Optional<List<Unit>> strongestRival =
+        ProUtils.getEnemyPlayers(player).stream()
+            .map(enemy -> findFleetNear(homeWaters, enemy))
+            .filter(fleet -> fleet.stream().anyMatch(warship))
+            .max(
+                Comparator.comparingInt(
+                    fleet -> TuvUtils.getTuv(fleet, proData.getUnitValueMap())));
+    if (strongestRival.isEmpty()) {
+      return;
+    }
+    final List<Unit> rivalUnits = new ArrayList<>(strongestRival.get());
+    final GamePlayer rival = rivalUnits.getFirst().getOwner();
+    rivalUnits.addAll(
+        ProPurchaseUtils.findBestFleet(
+            rival, rival.getResources().getQuantity(Constants.PUS), data));
+    final List<Unit> myUnits = findFleetNear(homeWaters, player);
+    ProLogger.info(
+        String.format(
+            "Purchase fleet first: my fleet=%s, rival fleet with its next build=%s",
+            summarizeUnits(myUnits), summarizeUnits(rivalUnits)));
+
+    final List<ProPurchaseOption> fleetOptions =
+        Stream.concat(
+                purchaseOptions.getSeaDefenseOptions().stream().filter(o -> !o.isTransport()),
+                purchaseOptions.getAirOptions().stream())
+            .toList();
+    final List<ProPlaceTerritory> seaPlaces =
+        purchaseTerritories.values().stream()
+            .flatMap(ppt -> ppt.getCanPlaceTerritories().stream())
+            .filter(place -> place.getTerritory().isWater() && place.isCanHold())
+            .sorted(Comparator.comparingDouble(ProPlaceTerritory::getStrategicValue).reversed())
+            .distinct()
+            .toList();
+    for (final ProPlaceTerritory place : seaPlaces) {
+      for (final ProPurchaseTerritory factory :
+          getPurchaseTerritories(place, purchaseTerritories)) {
+        final List<Unit> ships =
+            selectShips(place, factory, purchaseTerritories, fleetOptions, myUnits, rivalUnits);
+        if (!ships.isEmpty() && isSafeAtSea(place, purchaseTerritories, ships)) {
+          resourceTracker.confirmTempPurchases();
+          myUnits.addAll(ships);
+          ProLogger.debug(place.getTerritory() + ", fleet first: " + summarizeUnits(ships));
+          addUnitsToPlaceTerritory(place, ships, purchaseTerritories);
+        } else {
+          resourceTracker.clearTempPurchases();
+        }
+      }
+    }
+  }
+
+  /** Temporarily buys ships at {@code factory} until {@code myUnits} with them beat the rival. */
+  private List<Unit> selectShips(
+      final ProPlaceTerritory place,
+      final ProPurchaseTerritory factory,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final List<ProPurchaseOption> fleetOptions,
+      final List<Unit> myUnits,
+      final List<Unit> rivalUnits) {
+    final Territory sea = place.getTerritory();
+    final List<ProPurchaseOption> options =
+        ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
+            proData, player, fleetOptions, sea, factory.getTerritory(), isBid);
+    final List<Unit> ships = new ArrayList<>();
+    final List<Unit> fleet = new ArrayList<>(myUnits);
+    int remainingUnitProduction = factory.getRemainingUnitProduction();
+    while (remainingUnitProduction > 0
+        && calc.estimateAttackBattleResults(proData, sea, fleet, rivalUnits, List.of())
+                .getWinPercentage()
+            < proData.getWinPercentage()) {
+      ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
+          proData,
+          player,
+          startOfTurnData,
+          options,
+          resourceTracker,
+          remainingUnitProduction,
+          ships,
+          purchaseTerritories,
+          0,
+          sea);
+      final List<Unit> placed = ProPurchaseUtils.getPlaceUnits(sea, purchaseTerritories);
+      placed.addAll(ships);
+      final int freeDeck = ProTransportUtils.getUnusedCarrierCapacity(player, sea, placed);
+      final int freeLocalDeck =
+          ProTransportUtils.getUnusedLocalCarrierCapacity(player, sea, placed);
+      final boolean needDestroyer =
+          rivalUnits.stream().anyMatch(Matches.unitHasSubBattleAbilities())
+              && fleet.stream().noneMatch(Matches.unitIsDestroyer());
+      final Map<ProPurchaseOption, Double> efficiencies = new HashMap<>();
+      for (final ProPurchaseOption option : options) {
+        efficiencies.put(
+            option,
+            option.getSeaDefenseEfficiency(
+                data, myUnits, ships, needDestroyer, freeDeck, freeLocalDeck));
+      }
+      final Optional<ProPurchaseOption> selected =
+          ProPurchaseUtils.randomizePurchaseOption(efficiencies, "Fleet First");
+      if (selected.isEmpty()) {
+        break;
+      }
+      final List<Unit> units = selected.get().createTempUnits();
+      resourceTracker.tempPurchase(selected.get());
+      remainingUnitProduction -= selected.get().getQuantity();
+      ships.addAll(units);
+      fleet.addAll(units);
+    }
+    return ships;
+  }
+
+  private boolean isSafeAtSea(
+      final ProPlaceTerritory place,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final List<Unit> ships) {
+    final Territory sea = place.getTerritory();
+    final ProTerritory attack = territoryManager.getEnemyAttackOptions().getMax(sea);
+    if (attack == null) {
+      return true;
+    }
+    final List<Unit> defenders = new ArrayList<>(place.getDefendingUnits());
+    defenders.addAll(ProPurchaseUtils.getPlaceUnits(sea, purchaseTerritories));
+    defenders.addAll(ships);
+    final ProBattleResult result =
+        calc.estimateDefendBattleResults(
+            proData, sea, attack.getMaxUnits(), defenders, attack.getMaxBombardUnits());
+    return result.getTuvSwing() < 0
+        || result.getWinPercentage() < (100.0 - proData.getWinPercentage());
+  }
+
+  /**
+   * The warships of {@code owner} that can sail to {@code homeWaters} within {@link
+   * #NAVAL_RACE_TURNS}, the planes with them, and the planes in range of those waters.
+   */
+  private List<Unit> findFleetNear(final Set<Territory> homeWaters, final GamePlayer owner) {
+    final Predicate<Unit> fightsAtSea =
+        Matches.unitIsOwnedBy(owner)
+            .and(Matches.unitIsNotLand())
+            .and(Matches.unitIsNotSeaTransport())
+            .and(Matches.unitIsNotInfrastructure());
+    final List<Unit> fleet = new ArrayList<>();
+    for (final Territory t : data.getMap().getTerritories()) {
+      final List<Unit> units = t.getMatches(fightsAtSea);
+      if (units.isEmpty()) {
+        continue;
+      }
+      final int sailing = findDistance(homeWaters, t, Matches.territoryIsWater());
+      final int flying = findDistance(homeWaters, t, it -> true);
+      final List<Unit> ships =
+          CollectionUtils.getMatches(
+              units,
+              u ->
+                  Matches.unitIsSea().test(u)
+                      && sailing <= NAVAL_RACE_TURNS * u.getUnitAttachment().getMovement(owner));
+      fleet.addAll(ships);
+      fleet.addAll(
+          CollectionUtils.getMatches(
+              units,
+              u ->
+                  Matches.unitIsAir().test(u)
+                      && (!ships.isEmpty() || flying <= u.getUnitAttachment().getMovement(owner))));
+    }
+    return fleet;
+  }
+
+  private int findDistance(
+      final Set<Territory> from, final Territory to, final Predicate<Territory> canPass) {
+    return from.stream()
+        .mapToInt(t -> data.getMap().getDistance(t, to, canPass))
+        .filter(distance -> distance >= 0)
+        .min()
+        .orElse(Integer.MAX_VALUE);
+  }
+
   private boolean canReachEnemyByLand(final Set<Territory> from) {
+    // Impassable neutrals count as enemy territories, so the destination must be enterable too
+    final Predicate<Territory> canEnter = ProMatches.territoryCanPotentiallyMoveLandUnits(player);
     return territoryManager
-        .findClosestTerritory(
-            from,
-            ProMatches.territoryCanPotentiallyMoveLandUnits(player),
-            Matches.isTerritoryEnemy(player).and(Matches.territoryIsLand()))
+        .findClosestTerritory(from, canEnter, Matches.isTerritoryEnemy(player).and(canEnter))
         .isPresent();
+  }
+
+  /** Units that can't be shipped, or take up no room, are not cargo. */
+  private static boolean anyFitsOn(
+      final ProPurchaseOption transport, final List<ProPurchaseOption> cargoOptions) {
+    final int capacity = transport.getUnitType().getUnitAttachment().getTransportCapacity();
+    return cargoOptions.stream()
+        .anyMatch(cargo -> cargo.getTransportCost() > 0 && cargo.getTransportCost() <= capacity);
   }
 
   private boolean shouldSaveUpForAFleet(
@@ -682,6 +1072,11 @@ class ProPurchaseAi {
     if (resourceTracker.isEmpty()
         || purchaseOptions.getSeaDefenseOptions().isEmpty()
         || purchaseOptions.getSeaTransportOptions().isEmpty()) {
+      return false;
+    }
+    if (purchaseOptions.getSeaTransportOptions().stream()
+        .noneMatch(transport -> anyFitsOn(transport, purchaseOptions.getLandOptions()))) {
+      // A fleet could carry none of the land units on sale.
       return false;
     }
     if (canReachEnemyByLand(purchaseTerritories.keySet())) {
@@ -1493,37 +1888,21 @@ class ProPurchaseAi {
       final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
       final List<ProPlaceTerritory> prioritizedLandTerritories,
       final ProPurchaseOptionMap purchaseOptions,
-      final boolean hasExtraPUs,
-      final SlotHorizon slotHorizon) {
+      final boolean hasExtraPUs) {
 
     if (resourceTracker.isEmpty()) {
       return;
     }
     ProLogger.info(
-        "Purchase factory with resources: "
-            + resourceTracker
-            + ", hasExtraPUs="
-            + hasExtraPUs
-            + ", slotHorizon="
-            + slotHorizon);
+        "Purchase factory with resources: " + resourceTracker + ", hasExtraPUs=" + hasExtraPUs);
 
+    // Beta spends extra PUs only on a factory whose slots a front needs, and is as strict about its
+    // production and safety as without extra PUs
+    final boolean isForSlots = proData.isBeta() && hasExtraPUs;
     final ProOtherMoveOptions enemyAttackOptions = territoryManager.getEnemyAttackOptions();
 
-    // Hard Beta buys a factory for the extra slots when the PUs outrun the slots it has.
-    final boolean slotConstrained =
-        proData.isBeta()
-            && (slotHorizon == SlotHorizon.NEXT_TURN
-                ? isNextTurnSlotConstrained(factoryPurchaseTerritories.keySet(), purchaseOptions)
-                : isSlotConstrained(purchaseTerritories, purchaseOptions));
-    if (slotConstrained) {
-      ProLogger.debug("Production slots can't absorb the PUs: " + resourceTracker);
-    } else if (slotHorizon == SlotHorizon.NEXT_TURN) {
-      return;
-    }
-
     // Only try to purchase a factory if all production was used in prioritized land territories
-    for (final ProPlaceTerritory placeTerritory :
-        slotConstrained ? List.<ProPlaceTerritory>of() : prioritizedLandTerritories) {
+    for (final ProPlaceTerritory placeTerritory : prioritizedLandTerritories) {
       final Territory t = placeTerritory.getTerritory();
       if (purchaseTerritories.get(t).getRemainingUnitProduction() > 0) {
         ProLogger.debug("Not purchasing a factory since remaining land production in " + t);
@@ -1554,7 +1933,7 @@ class ProPurchaseAi {
       // PUs
       final int production =
           TerritoryAttachment.get(t).map(TerritoryAttachment::getProduction).orElse(0);
-      if ((production < 3 && !hasExtraPUs && !slotConstrained) || production < 2) {
+      if ((production < 3 && (!hasExtraPUs || isForSlots)) || production < 2) {
         continue;
       }
 
@@ -1610,7 +1989,7 @@ class ProPurchaseAi {
     ProLogger.debug("Possible factory territories: " + purchaseFactoryTerritories);
 
     // Remove any territories that don't have local land superiority
-    if (!hasExtraPUs || slotConstrained) {
+    if (!hasExtraPUs || isForSlots) {
       purchaseFactoryTerritories.removeIf(
           t ->
               !ProBattleUtils.territoryHasLocalLandSuperiority(
@@ -1643,10 +2022,12 @@ class ProPurchaseAi {
               + value
               + ", numNearbyEnemyTerritories="
               + numNearbyEnemyTerritories);
-      if (value > maxValue
-          && ((numNearbyEnemyTerritories >= 4 && territoryValueMap.get(t) >= 1)
-              || (isAdjacentToSea && hasExtraPUs)
-              || slotConstrained)) {
+      final boolean isUseful =
+          isForSlots
+              ? isFrontThatNeedsSlots(t, purchaseTerritories)
+              : (numNearbyEnemyTerritories >= 4 && territoryValueMap.get(t) >= 1)
+                  || (isAdjacentToSea && hasExtraPUs);
+      if (value > maxValue && isUseful) {
         maxValue = value;
         maxTerritory = t;
       }
@@ -1671,6 +2052,17 @@ class ProPurchaseAi {
               maxPlacedUnit = u;
             }
           }
+        }
+      }
+
+      // Pay for the whole factory rather than give up a unit its territory needs
+      if (isForSlots && maxPlacedUnit != null) {
+        final List<Unit> defenders = defendersIncludingBought(maxPlacedTerritory);
+        defenders.remove(maxPlacedUnit);
+        if (!holds(maxPlacedTerritory.getTerritory(), defenders)) {
+          maxPlacedOption = null;
+          maxPlacedTerritory = null;
+          maxPlacedUnit = null;
         }
       }
 
@@ -1721,67 +2113,66 @@ class ProPurchaseAi {
     }
   }
 
-  private boolean isSlotConstrained(
-      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
-      final ProPurchaseOptionMap purchaseOptions) {
-    final long freeSlots =
-        purchaseTerritories.values().stream()
-            .mapToLong(ppt -> Math.max(0, ppt.getRemainingUnitProduction()))
-            .sum();
-    return isSlotConstrained(
-        resourceTracker.getRemainingPUs(data), freeSlots, typicalLandUnitCost(purchaseOptions));
-  }
-
   /**
-   * Whether next turn's slots can't absorb the PUs left now plus next turn's income. The purchase
-   * runs on the simulated end-of-turn board, so the territories I own there forecast that income
-   * and the slots, including those of factories captured this turn.
+   * Whether next turn's income buys at least one unit more than next turn's slots take, at the
+   * average cost of the units bought so far: the mix wanted before slots run out. The purchase runs
+   * on the simulated end-of-turn board, so factories captured this turn count.
    */
-  private boolean isNextTurnSlotConstrained(
-      final Set<Territory> boughtFactoryTerritories, final ProPurchaseOptionMap purchaseOptions) {
+  private boolean slotsKeepLimitingTheBuy(
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories, final int startingPus) {
     final List<Territory> owned = data.getMap().getTerritoriesOwnedBy(player);
-    final long nextTurnSlots = nextTurnSlots(owned, boughtFactoryTerritories, data, player);
-    final int income = AbstractEndTurnDelegate.getProduction(owned, data);
-    return isSlotConstrained(
-        resourceTracker.getRemainingPUs(data) + income,
-        nextTurnSlots,
-        typicalLandUnitCost(purchaseOptions));
-  }
-
-  /** Slots of the factories in {@code owned} plus those of the factories bought this turn. */
-  static long nextTurnSlots(
-      final Collection<Territory> owned,
-      final Collection<Territory> boughtFactoryTerritories,
-      final GameState data,
-      final GamePlayer player) {
-    final long existing =
+    final long nextTurnSlots =
         owned.stream()
             .filter(ProMatches.territoryHasFactoryAndIsOwnedLand(player))
             .mapToLong(t -> Math.max(0, ProPurchaseUtils.getUnitProduction(data, t, player)))
             .sum();
-    final long bought =
-        boughtFactoryTerritories.stream()
-            .mapToLong(t -> TerritoryAttachment.getProduction(t))
-            .sum();
-    return existing + bought;
+    final long income = AbstractEndTurnDelegate.getProduction(owned, data);
+    final int units = findBoughtUnits(placedUnits(purchaseTerritories)).size();
+    final int spent = startingPus - resourceTracker.getRemainingPUs(data);
+    ProLogger.debug(
+        units + " units for " + spent + ", next " + nextTurnSlots + " slots for " + income);
+    return units == 0 ? nextTurnSlots == 0 : income * units >= spent * (nextTurnSlots + 1);
   }
 
-  private static int typicalLandUnitCost(final ProPurchaseOptionMap purchaseOptions) {
-    return (int)
-        Math.round(
-            purchaseOptions.getLandOptions().stream()
-                .filter(o -> !o.isConstruction() && o.getQuantity() == 1 && o.getCost() > 0)
-                .mapToInt(ProPurchaseOption::getCost)
-                .average()
-                .orElse(0));
+  private static List<ProPlaceTerritory> landPlaces(
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories) {
+    return purchaseTerritories.values().stream()
+        .flatMap(ppt -> ppt.getCanPlaceTerritories().stream())
+        .filter(place -> !place.getTerritory().isWater())
+        .toList();
   }
 
   /**
-   * True when the PUs can't all be spent in the free slots at the typical unit cost. Maps without a
-   * production limit report Integer.MAX_VALUE slots per factory, hence the long.
+   * Whether {@code t} borders an enemy, or is nearer to one by land than each of the full
+   * factories, and an army fights there that they can't replace soon. Without the army, a factory
+   * opens a new front, eg: the UK's in India, which the purchase before the ships decides on.
    */
-  static boolean isSlotConstrained(final int pus, final long freeSlots, final int typicalUnitCost) {
-    return typicalUnitCost > 0 && pus >= typicalUnitCost && pus > freeSlots * typicalUnitCost;
+  private boolean isFrontThatNeedsSlots(
+      final Territory t, final Map<Territory, ProPurchaseTerritory> fullFactories) {
+    final int distance = ProUtils.getClosestEnemyLandTerritoryDistance(data, player, t);
+    final boolean isBehindAFactory =
+        fullFactories.keySet().stream()
+            .mapToInt(f -> ProUtils.getClosestEnemyLandTerritoryDistance(data, player, f))
+            .anyMatch(d -> d > 0 && d <= distance);
+    if (distance < 1 || (distance > 1 && isBehindAFactory)) {
+      return false;
+    }
+    final Predicate<Unit> isMyArmy =
+        Matches.unitIsOwnedBy(player)
+            .and(Matches.unitIsLand())
+            .and(Matches.unitIsNotInfrastructure());
+    final Set<Territory> front =
+        data.getMap()
+            .getNeighbors(
+                t,
+                ProBattleUtils.MEDIUM_RANGE,
+                ProMatches.territoryCanMoveLandUnits(player, false));
+    front.add(t);
+    final int army = front.stream().mapToInt(near -> near.getMatches(isMyArmy).size()).sum();
+    final long slots =
+        fullFactories.values().stream().mapToLong(ProPurchaseTerritory::getUnitProduction).sum();
+    ProLogger.trace(t + ", distance=" + distance + ", army=" + army + ", slots=" + slots);
+    return army >= TURNS_TO_REPLACE_AN_ARMY * slots;
   }
 
   private List<ProPlaceTerritory> prioritizeSeaTerritories(
@@ -2337,6 +2728,8 @@ class ProPurchaseAi {
         final List<ProPurchaseOption> amphibPurchaseOptionsForTerritory =
             ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
                 proData, player, purchaseOptions.getLandOptions(), landTerritory, isBid);
+        // Units that can't be shipped, or take up no room, are not cargo
+        amphibPurchaseOptionsForTerritory.removeIf(ppo -> ppo.getTransportCost() <= 0);
 
         // Find transports that need loaded and units to ignore that are already paired up
         final List<Unit> transportsThatNeedUnits = new ArrayList<>();
@@ -2413,7 +2806,7 @@ class ProPurchaseAi {
                   t);
               final Map<ProPurchaseOption, Double> amphibEfficiencies = new LinkedHashMap<>();
               for (final ProPurchaseOption ppo : amphibPurchaseOptionsForTerritory) {
-                if (ppo.getTransportCost() > 0 && ppo.getTransportCost() <= transportCapacity) {
+                if (ppo.getTransportCost() <= transportCapacity) {
                   amphibEfficiencies.put(
                       ppo,
                       ppo.getAmphibEfficiency(data, ownedLocalAmphibUnits, amphibUnitsToPlace));
@@ -2458,9 +2851,25 @@ class ProPurchaseAi {
                 purchaseTerritories,
                 0,
                 t);
+            ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
+                proData,
+                player,
+                startOfTurnData,
+                amphibPurchaseOptionsForTerritory,
+                resourceTracker,
+                remainingUnitProduction,
+                amphibUnitsToPlace,
+                purchaseTerritories,
+                0,
+                t);
             final Map<ProPurchaseOption, Double> transportEfficiencies = new LinkedHashMap<>();
             for (final ProPurchaseOption ppo : seaTransportPurchaseOptionsForTerritory) {
-              transportEfficiencies.put(ppo, ppo.getTransportEfficiencyRatio());
+              final int capacity = ppo.getUnitType().getUnitAttachment().getTransportCapacity();
+              if (anyFitsOn(ppo, amphibPurchaseOptionsForTerritory)
+                  || potentialUnitsToLoad.stream()
+                      .anyMatch(u -> u.getUnitAttachment().getTransportCost() <= capacity)) {
+                transportEfficiencies.put(ppo, ppo.getTransportEfficiencyRatio());
+              }
             }
             final Optional<ProPurchaseOption> optionalSelectedOption =
                 ProPurchaseUtils.randomizePurchaseOption(
@@ -2533,13 +2942,11 @@ class ProPurchaseAi {
       final int minTransportCost =
           amphibPurchaseOptions.stream()
               .mapToInt(ProPurchaseOption::getTransportCost)
-              .filter(c -> c > 0)
               .min()
               .orElse(0);
       final Map<ProPurchaseOption, Double> amphibEfficiencies = new LinkedHashMap<>();
       for (final ProPurchaseOption ppo : amphibPurchaseOptions) {
-        if (ppo.getTransportCost() <= 0
-            || pickFodder != (ppo.getTransportCost() == minTransportCost)) {
+        if (pickFodder != (ppo.getTransportCost() == minTransportCost)) {
           continue;
         }
         amphibEfficiencies.put(
@@ -2552,10 +2959,8 @@ class ProPurchaseAi {
       }
       if (amphibEfficiencies.isEmpty()) {
         for (final ProPurchaseOption ppo : amphibPurchaseOptions) {
-          if (ppo.getTransportCost() > 0) {
-            amphibEfficiencies.put(
-                ppo, ppo.getAmphibEfficiency(data, ownedLocalAmphibUnits, amphibUnitsToPlace));
-          }
+          amphibEfficiencies.put(
+              ppo, ppo.getAmphibEfficiency(data, ownedLocalAmphibUnits, amphibUnitsToPlace));
         }
       }
       pickFodder = !pickFodder;
@@ -2674,14 +3079,23 @@ class ProPurchaseAi {
         }
 
         // Beta fills the slots with hit points, leaving the PUs left for the upgrade pass. Where
-        // land units can't walk to an enemy, carrier fighters come first.
+        // land units can't walk to an enemy, carrier fighters come first and troops that no
+        // transport could fetch stay unbought.
         final ProPurchaseOption bestAttackOption;
         if (proData.isBeta()) {
           final int fighterRoom =
               overseasOnly ? carrierFighterRoom(data, player, placedUnits(purchaseTerritories)) : 0;
           bestAttackOption =
               bestCarrierFighter(purchaseOptionsForTerritory, fighterRoom)
-                  .or(() -> mostHitPointsPerPu(purchaseOptionsForTerritory))
+                  .or(
+                      () ->
+                          overseasOnly
+                                  && hasStrandedTroops(
+                                      t,
+                                      purchaseTerritories,
+                                      player.getResources().getQuantity(Constants.PUS))
+                              ? Optional.empty()
+                              : mostHitPointsPerPu(purchaseOptionsForTerritory))
                   .orElse(null);
         } else {
           bestAttackOption = bestLongRangeAttackOption(purchaseOptionsForTerritory);
@@ -2754,6 +3168,44 @@ class ProPurchaseAi {
         addUnitsToPlace(placeTerritory, selectedOption.createTempUnits());
       }
     }
+  }
+
+  /**
+   * True when more land units wait at {@code land} than the transports near it can lift, even if
+   * {@code pusForTransports} bought more of them.
+   */
+  private boolean hasStrandedTroops(
+      final Territory land,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final int pusForTransports) {
+    final Predicate<Unit> isCargo = ProMatches.unitIsOwnedCombatTransportableUnit(player);
+    final List<Unit> cargo = land.getMatches(isCargo);
+    cargo.addAll(
+        CollectionUtils.getMatches(
+            ProPurchaseUtils.getPlaceUnits(land, purchaseTerritories), isCargo));
+    int lift =
+        proData.getPurchaseOptions().getSeaTransportOptions().stream()
+            .filter(option -> option.getCost() > 0)
+            .mapToInt(
+                option ->
+                    pusForTransports
+                        / option.getCost()
+                        * option.getQuantity()
+                        * option.getUnitType().getUnitAttachment().getTransportCapacity())
+            .max()
+            .orElse(0);
+    // The coast and two zones beyond it
+    for (final Territory sea :
+        data.getMap().getNeighbors(land, 3, ProMatches.territoryCanMoveSeaUnits(player, false))) {
+      final List<Unit> units = ProPurchaseUtils.getPlaceUnits(sea, purchaseTerritories);
+      units.addAll(sea.getUnits());
+      lift +=
+          units.stream()
+              .filter(ProMatches.unitIsOwnedTransport(player))
+              .mapToInt(u -> u.getUnitAttachment().getTransportCapacity())
+              .sum();
+    }
+    return ProTransportUtils.findUnitsTransportCost(cargo) > lift;
   }
 
   /** Stock Hard's leftover pick: long range attack, preferring air ten times over. */
@@ -2839,10 +3291,169 @@ class ProPurchaseAi {
     return hitPointsLost > 0 || gain <= 0 || extraCost <= 0 ? 0 : gain / extraCost;
   }
 
+  /**
+   * When this turn's purchase has no attack support, gives one such unit to the first stack that
+   * lacks it, eg: an artillery in place of an infantry, or of an armour when no PUs are left. When
+   * that works nowhere, a stack gives up two units for it, and {@link
+   * #upgradeUnitsWithRemainingPUs} spends the change. Returns the type swapped in, if any.
+   */
+  private Optional<UnitType> addAttackSupport(
+      final List<ProPlaceTerritory> prioritizedLandTerritories,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final ProPurchaseOptionMap purchaseOptions) {
+    final List<ProPurchaseOption> cheapestFirst =
+        purchaseOptions.getLandOptions().stream()
+            .filter(o -> o.getQuantity() == 1 && !o.isConsumesUnits() && !o.isSingleUse())
+            .sorted(Comparator.comparingInt(ProPurchaseOption::getCost))
+            .toList();
+    for (int replaced = 1; replaced <= 2; replaced++) {
+      for (final ProPlaceTerritory place : prioritizedLandTerritories) {
+        final Optional<UnitType> support =
+            swapInAttackSupport(place, replaced, cheapestFirst, purchaseTerritories);
+        if (support.isPresent()) {
+          return support;
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Replaces {@code replaced} units bought for {@code place} with one attack-support unit. A swap
+   * that weakens the defence must leave a territory that holds.
+   */
+  private Optional<UnitType> swapInAttackSupport(
+      final ProPlaceTerritory place,
+      final int replaced,
+      final List<ProPurchaseOption> options,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories) {
+    final Territory t = place.getTerritory();
+    final List<Unit> stack =
+        CollectionUtils.getMatches(place.getDefendingUnits(), Matches.unitIsOwnedBy(player));
+    stack.addAll(place.getPlaceUnits());
+    final List<Unit> allBought = placedUnits(purchaseTerritories);
+    for (final ProPurchaseOption current : options) {
+      final List<Unit> removed =
+          CollectionUtils.getNMatches(
+              findBoughtUnits(place.getPlaceUnits()),
+              replaced,
+              Matches.unitIsOfType(current.getUnitType()));
+      if (removed.size() < replaced) {
+        continue;
+      }
+      final List<ProPurchaseOption> supportOptions =
+          ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
+              proData, player, options, t, isBid);
+      removed.forEach(u -> resourceTracker.removeTempPurchase(current));
+      ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
+          proData,
+          player,
+          startOfTurnData,
+          supportOptions,
+          resourceTracker,
+          1,
+          List.of(),
+          purchaseTerritories,
+          0,
+          t);
+      resourceTracker.clearTempPurchases();
+      final Optional<ProPurchaseOption> support =
+          supportOptions.stream()
+              .filter(o -> isAttackSupportSwap(o, current, replaced, stack, allBought, player))
+              .findFirst();
+      if (support.isEmpty()) {
+        continue;
+      }
+      final List<Unit> added = support.get().createTempUnits();
+      final List<Unit> defenders = new ArrayList<>(place.getDefendingUnits());
+      defenders.addAll(place.getPlaceUnits());
+      defenders.removeAll(removed);
+      defenders.addAll(added);
+      final boolean defendsWorse =
+          replaced > 1 || support.get().getDefense() < current.getDefense();
+      if (defendsWorse && !holds(t, defenders)) {
+        continue;
+      }
+      removed.forEach(u -> resourceTracker.removePurchase(current));
+      resourceTracker.purchase(support.get());
+      place.getPlaceUnits().removeAll(removed);
+      addUnitsToPlace(place, added);
+      ProLogger.info(
+          String.format(
+              "%s: swapped %s for %s as attack support",
+              t.getName(), summarizeUnits(removed), summarizeUnits(added)));
+      return Optional.of(support.get().getUnitType());
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Whether one {@code support} unit should replace {@code replaced} {@code current} units of
+   * {@code stack}: neither the stack nor {@code allBought} has such support, it takes as many hits
+   * as one of them, leaves at least {@link #MIN_SUPPORTED_STACK} units to support, and with the
+   * bonus it gives the stack attacks better, or as well for fewer PUs.
+   */
+  static boolean isAttackSupportSwap(
+      final ProPurchaseOption support,
+      final ProPurchaseOption current,
+      final int replaced,
+      final Collection<Unit> stack,
+      final Collection<Unit> allBought,
+      final GamePlayer player) {
+    final List<UnitSupportAttachment> rules = attackSupportRules(support.getUnitType(), player);
+    final Predicate<UnitType> isSupported =
+        type -> rules.stream().anyMatch(rule -> rule.getUnitType().contains(type));
+    final boolean hasSupport =
+        Stream.concat(stack.stream(), allBought.stream())
+            .flatMap(u -> attackSupportRules(u.getType(), player).stream())
+            .anyMatch(rule -> rule.getUnitType().stream().anyMatch(isSupported));
+    final int left =
+        CollectionUtils.countMatches(stack, u -> isSupported.test(u.getType()))
+            - (isSupported.test(current.getUnitType()) ? replaced : 0);
+    if (hasSupport
+        || left < MIN_SUPPORTED_STACK
+        || support.getHitPoints() < current.getHitPoints()) {
+      return false;
+    }
+    final int bonus =
+        rules.stream().mapToInt(rule -> rule.getBonus() * Math.min(rule.getNumber(), left)).sum();
+    final double attackGain = support.getAttack() + bonus - replaced * current.getAttack();
+    return attackGain > 0 || (attackGain == 0 && support.getCost() < replaced * current.getCost());
+  }
+
+  private static List<UnitSupportAttachment> attackSupportRules(
+      final UnitType unitType, final GamePlayer player) {
+    return UnitSupportAttachment.get(unitType).stream()
+        .filter(rule -> rule.getOffence() && rule.getAllied() && rule.getBonus() > 0)
+        .filter(rule -> rule.getStrength() || rule.getRoll())
+        .filter(rule -> rule.getNumber() > 0 && rule.getUnitType() != null)
+        .filter(rule -> rule.getPlayers().contains(player))
+        .toList();
+  }
+
+  /** Whether {@code defenders} hold {@code t} against the strongest attack and a combined one. */
+  private boolean holds(final Territory t, final List<Unit> defenders) {
+    final ProOtherMoveOptions enemyAttackOptions = territoryManager.getEnemyAttackOptions();
+    final ProTerritory maxAttack = enemyAttackOptions.getMax(t);
+    if (maxAttack == null) {
+      return true;
+    }
+    final Set<Unit> attackers = new HashSet<>(maxAttack.getMaxUnits());
+    attackers.addAll(maxAttack.getMaxAmphibUnits());
+    final ProBattleResult result =
+        calc.calculateBattleResults(
+            proData, t, attackers, defenders, maxAttack.getMaxBombardUnits());
+    return ProScoring.isHeld(result, t.equals(proData.getMyCapital()), proData.getWinPercentage())
+        && !ProCaptureChainUtils.needsDefence(
+            proData, t, chains.runAndLog(proData, calc, enemyAttackOptions, t, defenders));
+  }
+
+  /** Neither replaces nor buys {@code swappedInSupport}: the one just swapped in is enough. */
   private void upgradeUnitsWithRemainingPUs(
       final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
       final ProPurchaseOptionMap purchaseOptions,
-      final List<ProPurchaseOption> airOptions) {
+      final List<ProPurchaseOption> airOptions,
+      final List<UnitType> swappedInSupport) {
 
     if (resourceTracker.isEmpty()) {
       return;
@@ -2875,6 +3486,7 @@ class ProPurchaseAi {
       // Determine units that can be produced in this territory
       final List<ProPurchaseOption> airAndLandPurchaseOptions = new ArrayList<>(airOptions);
       airAndLandPurchaseOptions.addAll(purchaseOptions.getLandOptions());
+      airAndLandPurchaseOptions.removeIf(o -> swappedInSupport.contains(o.getUnitType()));
       final List<ProPurchaseOption> purchaseOptionsForTerritory =
           ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
               proData, player, airAndLandPurchaseOptions, t, isBid);
@@ -2923,7 +3535,10 @@ class ProPurchaseAi {
               && ppo.getCost() > minPurchaseOption.getCost()
               && (ppo.isAir()
                   || placeTerritory.getStrategicValue() >= 0.25
-                  || ppo.getTransportCost() <= minPurchaseOption.getTransportCost())) {
+                  // A unit that can't be shipped has a negative cost
+                  || (ppo.getTransportCost() <= minPurchaseOption.getTransportCost()
+                      && (ppo.getTransportCost() >= 0
+                          || minPurchaseOption.getTransportCost() < 0)))) {
             double efficiency;
             if (proData.isBeta()) {
               efficiency = firepowerGainPerPu(ppo, minPurchaseOption);

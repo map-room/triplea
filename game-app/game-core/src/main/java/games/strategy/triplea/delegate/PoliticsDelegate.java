@@ -9,6 +9,7 @@ import games.strategy.engine.data.RelationshipType;
 import games.strategy.engine.data.Resource;
 import games.strategy.engine.data.ResourceCollection;
 import games.strategy.engine.data.Territory;
+import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.changefactory.ChangeFactory;
 import games.strategy.engine.delegate.IDelegateBridge;
 import games.strategy.triplea.Properties;
@@ -17,6 +18,7 @@ import games.strategy.triplea.attachments.ICondition;
 import games.strategy.triplea.attachments.PoliticalActionAttachment;
 import games.strategy.triplea.attachments.RulesAttachment;
 import games.strategy.triplea.attachments.TriggerAttachment;
+import games.strategy.triplea.attachments.UnitAttachment;
 import games.strategy.triplea.delegate.battle.BattleDelegate;
 import games.strategy.triplea.delegate.remote.IPoliticsDelegate;
 import games.strategy.triplea.formatter.MyFormatter;
@@ -121,12 +123,15 @@ public class PoliticsDelegate extends BaseTripleADelegate implements IPoliticsDe
   }
 
   @Override
-  public void attemptAction(final PoliticalActionAttachment paa) {
+  public void attemptAction(final PoliticalActionAttachment requestedAction) {
     if (!Properties.getUsePolitics(getData().getProperties())) {
       notifyPoliticsTurnedOff();
       return;
     }
-    if (paa.canPerform(getTestedConditions())) {
+    // A request from another computer carries a copy, so go on with this game's own attachment.
+    final PoliticalActionAttachment paa =
+        getValidActions().stream().filter(requestedAction::equals).findFirst().orElse(null);
+    if (paa != null) {
       if (checkEnoughMoney(paa)) { // See if the player has got enough money to pay for the action
         final ActionRoll roll =
             ActionRoll.roll(
@@ -686,6 +691,15 @@ public class PoliticsDelegate extends BaseTripleADelegate implements IPoliticsDe
                   originalOwner -> {
                     if (originalOwner.equals(p2)) {
                       change.add(ChangeFactory.changeOwner(t, originalOwner));
+                      change.add(
+                          ChangeFactory.changeOwner(
+                              t.getMatches(
+                                  Matches.unitIsInfrastructure()
+                                      .and(Matches.unitCanMove().negate())
+                                      .and(PoliticsDelegate::isNotCargo)
+                                      .and(Matches.unitIsOwnedBy(p1))),
+                              originalOwner,
+                              t));
                     }
                   });
         }
@@ -695,5 +709,11 @@ public class PoliticsDelegate extends BaseTripleADelegate implements IPoliticsDe
       bridge.getHistoryWriter().startEvent("Giving back territories to original owners");
       bridge.addChange(change);
     }
+  }
+
+  /** Freight that can't move by itself, such as material for trucks, stays with its owner. */
+  private static boolean isNotCargo(final Unit unit) {
+    final UnitAttachment attachment = unit.getUnitAttachment();
+    return !attachment.isLandTransportable() && !attachment.isAirTransportable();
   }
 }

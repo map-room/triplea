@@ -1102,7 +1102,7 @@ public class MoveValidator {
     return false;
   }
 
-  private static Collection<Unit> getUnitsThatCantGoOnWater(final Collection<Unit> units) {
+  static Collection<Unit> getUnitsThatCantGoOnWater(final Collection<Unit> units) {
     final Collection<Unit> retUnits = new ArrayList<>();
     for (final Unit unit : units) {
       final UnitAttachment ua = unit.getUnitAttachment();
@@ -1111,10 +1111,6 @@ public class MoveValidator {
       }
     }
     return retUnits;
-  }
-
-  static boolean hasUnitsThatCantGoOnWater(final Collection<Unit> units) {
-    return !getUnitsThatCantGoOnWater(units).isEmpty();
   }
 
   private static Collection<Unit> getNonLand(final Collection<Unit> units) {
@@ -1131,18 +1127,6 @@ public class MoveValidator {
       max = left.max(max);
     }
     return max;
-  }
-
-  static BigDecimal getLeastMovement(final Collection<Unit> units) {
-    if (units.isEmpty()) {
-      throw new IllegalArgumentException("no units");
-    }
-    BigDecimal least = new BigDecimal(Integer.MAX_VALUE);
-    for (final Unit unit : units) {
-      final BigDecimal left = unit.getMovementLeft();
-      least = left.min(least);
-    }
-    return least;
   }
 
   // Determines whether we can pay the neutral territory charge for a given route for air units. We
@@ -1203,15 +1187,8 @@ public class MoveValidator {
       final GamePlayer player,
       final Map<Unit, Unit> unitsToSeaTransports,
       final MoveValidationResult result) {
-    if (!route.hasWater() || units.stream().allMatch(Matches.unitIsAir())) {
-      return result;
-    }
-    // If there are non-sea transports return
-    final boolean loadingNonSeaTransportsOnly =
-        !unitsToSeaTransports.isEmpty()
-            && unitsToSeaTransports.values().stream()
-                .noneMatch(Matches.unitIsSea().and(Matches.unitCanTransport()));
-    if (loadingNonSeaTransportsOnly) {
+    if (!route.hasWater()
+        || (unitsToSeaTransports.isEmpty() && units.stream().allMatch(Matches.unitIsAir()))) {
       return result;
     }
     final Territory routeEnd = route.getEnd();
@@ -1362,6 +1339,23 @@ public class MoveValidator {
         return result.setErrorReturnResult(I18n.text("rules.MoveValidator.enemySeaUnitsPresent"));
       }
       if (!isEditMode) {
+        final IntegerMap<Unit> loads = new IntegerMap<>();
+        for (final Map.Entry<Unit, Unit> entry : unitsToSeaTransports.entrySet()) {
+          final Unit unit = entry.getKey();
+          final Unit transport = entry.getValue();
+          loads.add(transport, unit.getUnitAttachment().getTransportCost());
+          final int alreadyUsed =
+              TransportUtils.getTransportCost(TransportTracker.transportingAndUnloaded(transport));
+          // Not 'getAvailableCapacity': on Pacific maps it gives no room to destroyers of players
+          // other than the Japanese, while the Pro AI also loads those.
+          if (!units.contains(unit)
+              || !Matches.unitCanBeTransported().test(unit)
+              || !Matches.unitIsSeaTransport().and(Matches.alliedUnit(player)).test(transport)
+              || alreadyUsed + loads.getInt(transport)
+                  > transport.getUnitAttachment().getTransportCapacity()) {
+            result.addDisallowedUnit("Not enough transports", unit);
+          }
+        }
         for (final Unit baseUnit : land) {
           if (baseUnit.hasMoved()) {
             result.addDisallowedUnit(I18n.text("rules.MoveValidator.movedBeforeLoading"), baseUnit);
@@ -1769,6 +1763,38 @@ public class MoveValidator {
             .andIf(hasSub, noEnemyDestroyer)
             .build();
 
+    // Avoid looking at the dependents
+    final Collection<Unit> unitsWhichAreNotBeingTransportedOrDependent =
+        CollectionUtils.getMatches(
+            units,
+            Matches.unitIsBeingTransportedByOrIsDependentOfSomeUnitInThisList(units, player, true)
+                .negate());
+
+    final boolean isSeaToSea = start.isWater() && end.isWater();
+    final Optional<Route> optionalWaterRoute =
+        isSeaToSea
+            ? data.getMap()
+                .getRouteForUnits(
+                    start,
+                    end,
+                    Matches.territoryIsWater().and(noImpassableOrRestrictedOrNeutral),
+                    units,
+                    player)
+            : Optional.empty();
+    final boolean forceSeaRoute =
+        isSeaToSea
+            && forceLandOrSeaRoute
+            && unitsWhichAreNotBeingTransportedOrDependent.stream().anyMatch(Matches.unitIsSea());
+    if (forceSeaRoute && optionalWaterRoute.isEmpty()) {
+      // Every water route is blocked, eg: by a closed canal. The move is illegal, but a blocked
+      // water route tells the player why, while a route over land makes no sense for sea units.
+      final Optional<Route> optionalBlockedWaterRoute =
+          data.getMap().getRoute(start, end, Matches.territoryIsWater());
+      if (optionalBlockedWaterRoute.isPresent()) {
+        return optionalBlockedWaterRoute;
+      }
+    }
+
     Optional<Route> optionalDefaultRoute =
         data.getMap()
             .getRouteForUnits(start, end, noImpassableOrRestrictedOrNeutral, units, player);
@@ -1790,12 +1816,6 @@ public class MoveValidator {
       return optionalDefaultRoute;
     }
     Route defaultRoute = optionalDefaultRoute.get();
-    // Avoid looking at the dependents
-    final Collection<Unit> unitsWhichAreNotBeingTransportedOrDependent =
-        CollectionUtils.getMatches(
-            units,
-            Matches.unitIsBeingTransportedByOrIsDependentOfSomeUnitInThisList(units, player, true)
-                .negate());
 
     // If start and end are land, try a land route. Don't force a land route, since planes may be
     // moving
@@ -1822,23 +1842,11 @@ public class MoveValidator {
     // If the start and end are water, try and get a water route don't force a water route, since
     // planes may be moving
     boolean mustGoSea = false;
-    if (start.isWater() && end.isWater()) {
-      final Optional<Route> optionalWaterRoute =
-          data.getMap()
-              .getRouteForUnits(
-                  start,
-                  end,
-                  Matches.territoryIsWater().and(noImpassableOrRestrictedOrNeutral),
-                  units,
-                  player);
-      if ((optionalWaterRoute.isPresent())
-          && ((optionalWaterRoute.get().numberOfSteps() <= defaultRoute.numberOfSteps())
-              || (forceLandOrSeaRoute
-                  && unitsWhichAreNotBeingTransportedOrDependent.stream()
-                      .anyMatch(Matches.unitIsSea())))) {
-        defaultRoute = optionalWaterRoute.get();
-        mustGoSea = true;
-      }
+    if (optionalWaterRoute.isPresent()
+        && (optionalWaterRoute.get().numberOfSteps() <= defaultRoute.numberOfSteps()
+            || forceSeaRoute)) {
+      defaultRoute = optionalWaterRoute.get();
+      mustGoSea = true;
     }
 
     final List<Predicate<Territory>> prioritizedMovePreferences =
@@ -1892,16 +1900,13 @@ public class MoveValidator {
                     .negate());
     final Predicate<Territory> noEnemyUnits = Matches.territoryHasNoEnemyUnits(player);
     final Predicate<Territory> noAa = Matches.territoryHasEnemyAaForFlyOver(player).negate();
-    final List<Predicate<Territory>> prioritizedMovePreferences =
-        new ArrayList<>(
-            List.of(
-                hasRequiredUnitsToMove.and(notEnemyOwned).and(noEnemyUnits),
-                hasRequiredUnitsToMove.and(noEnemyUnits),
-                hasRequiredUnitsToMove.and(noAa),
-                notEnemyOwned.and(noEnemyUnits),
-                noEnemyUnits,
-                noAa));
-    return prioritizedMovePreferences;
+    return List.of(
+        hasRequiredUnitsToMove.and(notEnemyOwned).and(noEnemyUnits),
+        hasRequiredUnitsToMove.and(noEnemyUnits),
+        hasRequiredUnitsToMove.and(noAa),
+        notEnemyOwned.and(noEnemyUnits),
+        noEnemyUnits,
+        noAa);
   }
 
   private static int getNeutralCharge(
