@@ -10,45 +10,9 @@ import org.junit.jupiter.api.Test;
 class ProLogUiTest {
 
   @AfterEach
-  void clearHandlers() {
-    ProLogUi.setExternalHandler(null);
+  void restoreLogWindow() {
     ProLogUi.setLogSink(null);
-  }
-
-  @Test
-  void externalHandlerReceivesLogMessages() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-
-    // ProLogger.info maps to Level.FINE; default ProLogSettings.logLevel is FINEST,
-    // so FINE passes the depth filter and notifyAiLogMessage is called synchronously
-    // via the external handler (no Swing indirection).
-    ProLogger.info("test message");
-
-    assertThat(captured).hasSize(1);
-    assertThat(captured.get(0)).contains("test message");
-  }
-
-  @Test
-  void externalHandlerReceivesDebugMessages() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-
-    ProLogger.debug("debug detail");
-
-    assertThat(captured).hasSize(1);
-    assertThat(captured.get(0)).contains("debug detail");
-  }
-
-  @Test
-  void clearingHandlerStopsCapture() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-    ProLogUi.setExternalHandler(null);
-
-    ProLogger.info("should not appear");
-
-    assertThat(captured).isEmpty();
+    ProLogUi.setLogDisplay(null);
   }
 
   @Test
@@ -70,5 +34,55 @@ class ProLogUiTest {
     ProLogUi.notifyAiLogMessage("Starting combat move phase");
 
     assertThat(sink).isEmpty();
+  }
+
+  @Test
+  void attachedLogDisplayReceivesAiLogMessages() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+
+    ProLogUi.notifyAiLogMessage("Starting combat move phase");
+
+    assertThat(display.messages).containsExactly("Starting combat move phase");
+  }
+
+  @Test
+  void logSinkTakesAiLogMessagesFromTheLogDisplay() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+    final List<String> sink = new ArrayList<>();
+    ProLogUi.setLogSink(sink::add);
+
+    ProLogUi.notifyAiLogMessage("Starting combat move phase");
+
+    assertThat(sink).containsExactly("Starting combat move phase");
+    assertThat(display.messages).isEmpty();
+  }
+
+  @Test
+  void logDisplayIsNotifiedOnceForEachNewRoundAndPlayer() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+
+    ProLogUi.notifyStartOfRound(7, "Germans");
+    ProLogUi.notifyStartOfRound(7, "Germans");
+    ProLogUi.notifyStartOfRound(7, "Russians");
+
+    assertThat(display.rounds).containsExactly("7-Germans", "7-Russians");
+  }
+
+  private static final class RecordingDisplay implements ProLogDisplay {
+    private final List<String> messages = new ArrayList<>();
+    private final List<String> rounds = new ArrayList<>();
+
+    @Override
+    public void addMessage(final String message) {
+      messages.add(message);
+    }
+
+    @Override
+    public void notifyNewRound(final int round, final String playerName) {
+      rounds.add(round + "-" + playerName);
+    }
   }
 }

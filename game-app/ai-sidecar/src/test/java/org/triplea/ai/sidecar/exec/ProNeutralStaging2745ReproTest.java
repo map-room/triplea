@@ -60,8 +60,7 @@ class ProNeutralStaging2745ReproTest {
   @Test
   void seededAmericansRound1DoesNotStageOnTheNeutralCoast() {
     final List<String> threatLines = new ArrayList<>();
-    final var previous = ProLogUi.getExternalHandler();
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           if (msg.contains("strengthDifference")
               || msg.contains("moved to safest territory")
@@ -81,7 +80,7 @@ class ProNeutralStaging2745ReproTest {
               .execute(canonical, new NoncombatMoveRequest(americansRound1Noncombat(), SEED))
               .moves();
     } finally {
-      ProLogUi.setExternalHandler(previous);
+      ProLogUi.setLogSink(null);
     }
 
     assertThat(moves).isNotEmpty();

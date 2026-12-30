@@ -57,8 +57,7 @@ class AmphibEscortExposure4709Test {
   @Test
   void escortedLandingOnJavaIsNotDroppedAsExposed() {
     final List<String> exposureLines = new ArrayList<>();
-    final var previous = ProLogUi.getExternalHandler();
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           if (msg.contains("amphib territory: Java")
               || msg.contains("42 Sea Zone, EnemyAttackers")) {
@@ -75,7 +74,7 @@ class AmphibEscortExposure4709Test {
                   canonical.cloneForSession(),
                   new PurchaseRequest(japaneseRound2Purchase(), SEED, "amphib-4709"));
     } finally {
-      ProLogUi.setExternalHandler(previous);
+      ProLogUi.setLogSink(null);
     }
 
     assertThat(exposureLines)

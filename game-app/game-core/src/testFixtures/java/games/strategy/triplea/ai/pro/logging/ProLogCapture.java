@@ -3,12 +3,11 @@ package games.strategy.triplea.ai.pro.logging;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.function.Consumer;
 
 /**
  * Test helper that redirects ProAI planner log output to an in-memory list and {@code System.out}.
  *
- * <p>Use try-with-resources to ensure the external handler is always restored:
+ * <p>Use try-with-resources to ensure the log sink is always cleared:
  *
  * <pre>{@code
  * try (ProLogCapture log = new ProLogCapture()) {
@@ -23,20 +22,18 @@ import java.util.function.Consumer;
  * }
  * }</pre>
  *
- * <p>Restores the prior external handler on close so nested captures work correctly.
+ * <p>Clears the log sink on close, so captures can not be nested.
  */
 public final class ProLogCapture implements AutoCloseable {
 
   private final List<String> lines = new ArrayList<>();
-  private final Consumer<String> previousHandler;
   private final ProLogSettings settings;
 
   public ProLogCapture() {
-    previousHandler = ProLogUi.getExternalHandler();
     settings = ProLogSettings.loadSettings();
     settings.setLogEnabled(true);
     settings.setLogLevel(java.util.logging.Level.FINEST);
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           synchronized (lines) {
             lines.add(msg);
@@ -59,9 +56,9 @@ public final class ProLogCapture implements AutoCloseable {
     }
   }
 
-  /** Restores the previous external handler. */
+  /** Clears the log sink. */
   @Override
   public void close() {
-    ProLogUi.setExternalHandler(previousHandler);
+    ProLogUi.setLogSink(null);
   }
 }

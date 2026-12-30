@@ -110,10 +110,10 @@ class BattleCalculator {
       final ListBackedAggregateResults aggregateResults = new ListBackedAggregateResults(runCount);
       final BattleTracker battleTracker = new BattleTracker();
       final List<Unit> attackerOrderOfLosses =
-          OrderOfLossesInputPanel.getUnitListByOrderOfLoss(
+          OrderOfLoss.getUnitListByOrderOfLoss(
               this.attackerOrderOfLosses, attackingUnits, gameData);
       final List<Unit> defenderOrderOfLosses =
-          OrderOfLossesInputPanel.getUnitListByOrderOfLoss(
+          OrderOfLoss.getUnitListByOrderOfLoss(
               this.defenderOrderOfLosses, defendingUnits, gameData);
       final IRandomSource trialRandomSource =
           seed != null ? new PlainRandomSource(seed) : randomSource;
