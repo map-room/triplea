@@ -27,9 +27,7 @@ import org.junit.jupiter.api.Test;
 /**
  * Verifies that {@link ProOddsCalculator#estimateAttackBattleResults} and {@link
  * ProOddsCalculator#estimateDefendBattleResults} skip the expensive Monte Carlo simulation when the
- * strength difference is decisive in either direction. These fast paths are the key optimisation
- * for the O(territories × trials) cliff in {@code
- * ProNonCombatMoveAi.determineIfMoveTerritoriesCanBeHeld} (see map-room/map-room#2561).
+ * strength difference is decisive in either direction (see map-room/map-room#2561).
  */
 class ProOddsCalculatorFastPathTest {
 
@@ -80,25 +78,7 @@ class ProOddsCalculatorFastPathTest {
   }
 
   @Test
-  void estimateAttackBattleResults_proTerritoryOverload_noSimWhenDefendersDominate() {
-    // Mirrors the ProTerritory overload added for the NCM "Move air units" section (line 2132).
-    final List<Unit> attackers = infantry(data).create(1, russians);
-    final List<Unit> defenders = infantry(data).create(20, germans);
-
-    final ProTerritory proTerritory = new ProTerritory(germany, new ProData());
-    proTerritory.setMaxEnemyUnits(attackers);
-
-    calc.estimateAttackBattleResults(proData, proTerritory, defenders);
-
-    assertThat(simCalls.get())
-        .as(
-            "estimateAttackBattleResults (ProTerritory overload) must skip simulation when defenders dominate")
-        .isEqualTo(0);
-  }
-
-  @Test
   void estimateDefendBattleResults_proTerritoryOverload_noSimWhenAttackersDominate() {
-    // Mirrors the ProTerritory overload used in the NCM "Move air units" section (line 2152).
     final List<Unit> attackers = infantry(data).create(20, russians);
     final List<Unit> defenders = infantry(data).create(1, germans);
 

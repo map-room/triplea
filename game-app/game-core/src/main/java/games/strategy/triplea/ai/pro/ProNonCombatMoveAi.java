@@ -935,7 +935,7 @@ class ProNonCombatMoveAi {
       patd.setMaxEnemyBombardUnits(enemyAttackMax.getMaxBombardUnits());
       final List<Unit> minDefendingUnitsAndNotAa = minDefendingUnits(patd);
       final ProBattleResult minResult =
-          calc.estimateAttackBattleResults(
+          calc.calculateBattleResults(
               proData,
               t,
               enemyAttackingUnits,
@@ -967,7 +967,7 @@ class ProNonCombatMoveAi {
       final List<Unit> defendingUnitsAndNotAa =
           CollectionUtils.getMatches(defendingUnits, Matches.unitIsAaForAnything().negate());
       final ProBattleResult result =
-          calc.estimateDefendBattleResults(
+          calc.calculateBattleResults(
               proData,
               t,
               enemyAttackingUnits,
@@ -2932,7 +2932,7 @@ class ProNonCombatMoveAi {
         final Collection<Unit> defendingUnits = proTerritory.getAllDefenders();
         defendingUnits.add(u);
         proTerritory.setBattleResultIfNull(
-            () -> calc.estimateAttackBattleResults(proData, proTerritory, defendingUnits));
+            () -> calc.calculateBattleResults(proData, proTerritory, defendingUnits));
         final ProBattleResult result = proTerritory.getBattleResult();
         ProLogger.trace(
             String.format(
@@ -2952,7 +2952,7 @@ class ProNonCombatMoveAi {
         final List<Unit> myDefenders =
             CollectionUtils.getMatches(defendingUnits, Matches.unitIsOwnedBy(player));
         final ProBattleResult result2 =
-            calc.estimateDefendBattleResults(proData, proTerritory, myDefenders);
+            calc.calculateBattleResults(proData, proTerritory, myDefenders);
         final boolean cantHoldWithoutAllies =
             result2.getWinPercentage() >= proData.getMinWinPercentage()
                 || result2.getTuvSwing() > 0;
