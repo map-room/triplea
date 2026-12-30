@@ -58,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 import org.triplea.java.collections.CollectionUtils;
@@ -739,6 +740,11 @@ class ProPurchaseAi {
         prioritizeLandTerritories(purchaseTerritories);
     purchaseAaUnits(
         purchaseTerritories, prioritizedLandTerritories, purchaseOptions.getAaOptions());
+    // Defenders and AA guns were bought for one territory, so spreading must not move them
+    final Set<Unit> boughtForTheirTerritory =
+        prioritizedLandTerritories.stream()
+            .flatMap(ppt -> ppt.getPlaceUnits().stream())
+            .collect(Collectors.toSet());
     purchaseLandUnits(purchaseTerritories, prioritizedLandTerritories, purchaseOptions);
 
     // Prioritize sea territories that need defended and purchase additional defenders
@@ -815,7 +821,8 @@ class ProPurchaseAi {
     // Redistribute land unit allocations across available factories using diminishing-returns
     // soft-cap so all buys don't concentrate at the single highest-priority factory
     // (map-room#2638).
-    redistributeLandPlacementUnits(purchaseTerritories, prioritizedLandTerritories);
+    redistributeLandPlacementUnits(
+        purchaseTerritories, prioritizedLandTerritories, boughtForTheirTerritory);
 
     // Determine final count of each production rule
     final IntegerMap<ProductionRule> purchaseMap =
@@ -3882,7 +3889,8 @@ class ProPurchaseAi {
    */
   void redistributeLandPlacementUnits(
       final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
-      final List<ProPlaceTerritory> prioritizedLandTerritories) {
+      final List<ProPlaceTerritory> prioritizedLandTerritories,
+      final Set<Unit> unitsThatStay) {
     if (prioritizedLandTerritories.isEmpty()) {
       return;
     }
@@ -3893,11 +3901,13 @@ class ProPurchaseAi {
     final List<Unit> allUnits = new ArrayList<>();
     final Map<Unit, ProPlaceTerritory> boughtFor = new HashMap<>();
     for (final ProPlaceTerritory ppt : prioritizedLandTerritories) {
-      for (final Unit unit : ppt.getPlaceUnits()) {
+      final List<Unit> movable =
+          ppt.getPlaceUnits().stream().filter(u -> !unitsThatStay.contains(u)).toList();
+      for (final Unit unit : movable) {
         boughtFor.put(unit, ppt);
       }
-      allUnits.addAll(ppt.getPlaceUnits());
-      ppt.getPlaceUnits().clear();
+      allUnits.addAll(movable);
+      ppt.getPlaceUnits().removeAll(movable);
     }
     if (allUnits.isEmpty()) {
       return;
