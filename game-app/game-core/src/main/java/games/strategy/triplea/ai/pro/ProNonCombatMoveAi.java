@@ -103,7 +103,6 @@ class ProNonCombatMoveAi {
     ProLogger.info("Starting non-combat move phase");
     chains.clear();
 
-
     // Current data at the start of non-combat move
     data = proData.getData();
     player = proData.getPlayer();
@@ -1209,7 +1208,10 @@ class ProNonCombatMoveAi {
         // determineIfMoveTerritoriesCanBeHeld optimistic (CanHold=true). Correct it now so
         // amphib staging (which runs later and reads isCanHold) does not select a zone the
         // real committed defenders cannot actually protect. (#2945)
-        if (patd.getValue() <= 0 && !canAlreadyBeHeld && !patd.getMaxEnemyUnits().isEmpty()) {
+        if (patd.getValue() <= 0
+            && !canAlreadyBeHeld
+            && patd.getMaxEnemyUnits().stream()
+                .anyMatch(Matches.unitIsSeaTransportButNotCombatSeaTransport().negate())) {
           patd.setCanHold(false);
         }
         final double tuvSwing = minResult.getTuvSwing();
@@ -2653,7 +2655,7 @@ class ProNonCombatMoveAi {
               // findWaterValue below this is decayed factory distance, not a staging target.
               // 64 Sea Zone was winning that comparison and pulling the US fleet onto the
               // True Neutral coast. #2745
-              if (proTerritory.getValue() >= 0.05 && value > maxValue) {
+              if ((isSafeForEvader || proTerritory.getValue() >= 0.05) && value > maxValue) {
                 maxValue = value;
                 maxValueTerritory = t;
               }

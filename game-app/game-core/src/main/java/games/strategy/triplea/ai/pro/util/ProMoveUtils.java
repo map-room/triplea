@@ -104,10 +104,9 @@ public final class ProMoveUtils {
                   u,
                   player);
         } else if (unitList.stream().allMatch(Matches.unitIsLand())) {
-          // Land unit on a transport must move via calculateAmphibRoutes, not here.
-          // Routing from a sea zone would produce a multi-step unload route which
-          // MoveValidator rejects with "Unloading units must stop where they are unloaded".
-          if (startTerritory.isWater()) {
+          // Cargo already aboard can unload from here only into a neighbouring territory. A longer
+          // route is rejected with "Unloading units must stop where they are unloaded".
+          if (startTerritory.isWater() && !map.getNeighbors(startTerritory).contains(t)) {
             continue;
           }
           // Land unit
