@@ -85,6 +85,13 @@ final class ProSplitResourceTrackerTest {
   }
 
   @Test
+  void remainingPusSpansBothPools() {
+    final ProSplitResourceTracker t = new ProSplitResourceTracker(12, 6, poolByTerritory, data);
+    t.purchase(ppoCost(5), tEurope);
+    assertThat(t.getRemainingPUs(data)).isEqualTo(13);
+  }
+
+  @Test
   void noTerritoryHasEnoughReturnsTrueIfEitherPoolHasEnough() {
     final ProSplitResourceTracker t = new ProSplitResourceTracker(10, 0, poolByTerritory, data);
     assertThat(t.hasEnough(ppoCost(5))).isTrue();
