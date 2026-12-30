@@ -72,8 +72,7 @@ public final class SidecarMain {
 
     // Route ProLogger messages (game-core ProAi debug output) to stdout via System.Logger.
     final System.Logger proLogger = System.getLogger("ProAi");
-    ProLogUi.setLogSink(
-        message -> proLogger.log(System.Logger.Level.INFO, "[ProAI] {0}", message));
+    ProLogUi.setLogSink(message -> proLogger.log(System.Logger.Level.INFO, "[ProAI] {0}", message));
 
     // Mirror the level into ProLogSettings so ProLogger's own depth filter matches.
     ProLogSettings.loadSettings().setLogLevel(julLevel);
