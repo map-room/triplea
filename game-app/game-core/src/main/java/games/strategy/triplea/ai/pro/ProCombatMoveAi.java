@@ -1647,7 +1647,7 @@ public class ProCombatMoveAi {
                   t,
                   patd.getMaxEnemyUnits(),
                   remainingUnitsToDefendWith,
-                  patd.getMaxBombardUnits());
+                  patd.getMaxEnemyBombardUnits());
           if (patd.isCanHold() && result2.getTuvSwing() > 0) {
             final List<Unit> unusedUnits = new ArrayList<>(patd.getMaxUnits());
             unusedUnits.addAll(patd.getMaxAmphibUnits());
@@ -1655,7 +1655,11 @@ public class ProCombatMoveAi {
             unusedUnits.addAll(remainingUnitsToDefendWith);
             final ProBattleResult result3 =
                 calc.calculateBattleResults(
-                    proData, t, patd.getMaxEnemyUnits(), unusedUnits, patd.getMaxBombardUnits());
+                    proData,
+                    t,
+                    patd.getMaxEnemyUnits(),
+                    unusedUnits,
+                    patd.getMaxEnemyBombardUnits());
             if (result3.getTuvSwing() < result2.getTuvSwing()) {
               result2 = result3;
               remainingUnitsToDefendWith = unusedUnits;
@@ -2105,7 +2109,7 @@ public class ProCombatMoveAi {
         ProSeaBlockerUtils.seaZonesInReach(data, player, from, ship.getMovementLeft().intValue())) {
       if (enemyTransports.containsValue(z)
           || z.anyUnitsMatch(Matches.enemyUnit(player))
-          || ProSeaBlockerUtils.enemyCanAttack(data, player, z, attackedTerritories())) {
+          || ProSeaBlockerUtils.enemyCanAttack(player, z, attackedTerritories())) {
         continue;
       }
       final Set<Territory> withZone = new HashSet<>(blocks);
@@ -3029,14 +3033,12 @@ public class ProCombatMoveAi {
     }
     ProLogger.info("Check retaken capital defenses after attack moves");
 
-    final List<Unit> retakers = new ArrayList<>(retake.getUnits());
-    retake.getAmphibAttackMap().values().forEach(retakers::addAll);
     final List<Unit> survivors =
         CollectionUtils.getMatches(
             calc.estimateAttackBattleResults(
                     proData,
                     myCapital,
-                    retakers,
+                    retake.getUnits(),
                     retake.getMaxEnemyDefenders(player),
                     retake.getBombardTerritoryMap().keySet())
                 .getAverageAttackersRemaining(),

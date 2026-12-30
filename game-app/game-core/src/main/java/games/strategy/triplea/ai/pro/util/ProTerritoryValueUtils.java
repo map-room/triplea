@@ -525,8 +525,15 @@ public final class ProTerritoryValueUtils {
     final List<Double> values = new ArrayList<>();
     final Collection<Territory> nearbyEnemyCapitalsAndFactories =
         findNearbyEnemyCapitalsAndFactories(t, enemyCapitalsAndFactoriesMap.keySet());
+    final Map<Territory, Integer> landDistances = new HashMap<>();
+    new BreadthFirstSearch(List.of(t), routeCond)
+        .traverse(
+            (territory, distance) -> {
+              landDistances.put(territory, distance);
+              return true;
+            });
     for (final Territory enemyCapitalOrFactory : nearbyEnemyCapitalsAndFactories) {
-      final int distance = data.getMap().getDistance(t, enemyCapitalOrFactory, routeCond);
+      final int distance = landDistances.getOrDefault(enemyCapitalOrFactory, -1);
       if (distance > 0) {
         values.add(enemyCapitalsAndFactoriesMap.get(enemyCapitalOrFactory) / Math.pow(2, distance));
       }
@@ -547,7 +554,7 @@ public final class ProTerritoryValueUtils {
             ProMatches.territoryIsEnemyOrCantBeHeld(player, territoriesThatCantBeHeld));
     nearbyEnemyTerritories.removeAll(territoriesToAttack);
     for (final Territory nearbyEnemyTerritory : nearbyEnemyTerritories) {
-      final int distance = data.getMap().getDistance(t, nearbyEnemyTerritory, routeCond);
+      final int distance = landDistances.getOrDefault(nearbyEnemyTerritory, -1);
       if (distance > 0) {
         double value =
             TerritoryAttachment.getProduction(nearbyEnemyTerritory)

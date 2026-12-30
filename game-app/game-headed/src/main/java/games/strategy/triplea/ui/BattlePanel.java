@@ -1,8 +1,10 @@
 package games.strategy.triplea.ui;
 
+import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.framework.I18n;
 import games.strategy.triplea.Properties;
 import games.strategy.triplea.delegate.DiceRoll;
 import games.strategy.triplea.delegate.Die;
@@ -32,6 +34,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.WindowConstants;
 import lombok.extern.slf4j.Slf4j;
 import org.triplea.java.Interruptibles;
+import org.triplea.java.collections.CollectionUtils;
 import org.triplea.swing.EventThreadJOptionPane;
 import org.triplea.swing.EventThreadJOptionPane.ConfirmDialogType;
 import org.triplea.swing.JButtonBuilder;
@@ -57,6 +60,10 @@ public final class BattlePanel extends ActionPanel {
   private UUID currentBattleDisplayed;
   private final Object battleDisplayedLock = new Object();
   private final JDialog battleWindow;
+
+  /** The size the last shown battle needed; null before the first one. */
+  private @Nullable Dimension contentFitSize;
+
   private BattleListing battleListing;
 
   BattlePanel(final TripleAFrame frame) {
@@ -70,8 +77,7 @@ public final class BattlePanel extends ActionPanel {
 
   /**
    * Sizes the battle window based on the map's dice sides and unit icon size, capped to fit on
-   * screen. Grows the window if it is currently smaller than required, but never shrinks a window
-   * the user has already enlarged.
+   * screen.
    */
   private void resizeBattleWindowToFitContent() {
     final UnitImageFactory unitImageFactory = getMap().getUiContext().getUnitImageFactory();
@@ -94,13 +100,26 @@ public final class BattlePanel extends ActionPanel {
     final int targetWidth = Math.min(desiredWidth, (int) (screenSize.width * 0.95));
     final int targetHeight = Math.min(desiredHeight, (int) (screenSize.height * 0.95));
 
-    battleWindow.setMinimumSize(
-        getMinimumBattleWindowSize(new Dimension(targetWidth, targetHeight)));
-    final Dimension currentSize = battleWindow.getSize();
-    if (currentSize.width < targetWidth || currentSize.height < targetHeight) {
-      battleWindow.setSize(
-          Math.max(currentSize.width, targetWidth), Math.max(currentSize.height, targetHeight));
-    }
+    final Dimension newContentFitSize = new Dimension(targetWidth, targetHeight);
+    battleWindow.setMinimumSize(getMinimumBattleWindowSize(newContentFitSize));
+    battleWindow.setSize(
+        getBattleWindowSize(battleWindow.getSize(), newContentFitSize, contentFitSize));
+    contentFitSize = newContentFitSize;
+  }
+
+  /**
+   * Grows a window that is smaller than its content needs, but only when that need is new (first
+   * battle, other icon size or screen). Otherwise the current size is the user's choice.
+   */
+  static Dimension getBattleWindowSize(
+      final Dimension currentSize,
+      final Dimension contentFitSize,
+      final @Nullable Dimension previousContentFitSize) {
+    return contentFitSize.equals(previousContentFitSize)
+        ? currentSize
+        : new Dimension(
+            Math.max(currentSize.width, contentFitSize.width),
+            Math.max(currentSize.height, contentFitSize.height));
   }
 
   static Dimension getMinimumBattleWindowSize(final Dimension contentFitSize) {
@@ -119,7 +138,7 @@ public final class BattlePanel extends ActionPanel {
     SwingUtilities.invokeLater(
         () -> {
           removeAll();
-          actionLabel.setText(gamePlayer.getName() + " battle");
+          actionLabel.setText(I18n.text("actions.BattlePanel.title", gamePlayer.getName()));
           setLayout(new BorderLayout());
           final JPanel panel = new JPanelBuilder().gridLayout(0, 1).add(actionLabel).build();
           battleListing.forEachBattle(
@@ -143,11 +162,14 @@ public final class BattlePanel extends ActionPanel {
             .addCenter(
                 new JButton(
                     SwingAction.of(
-                        battleType.toDisplayText() + " in " + territory.getName() + "...",
+                        I18n.text(
+                            "actions.BattlePanel.fight",
+                            battleType.toDisplayText(),
+                            territory.getName()),
                         () -> fightBattleAction(territory, battleType))))
             .addEast(
                 new JButtonBuilder()
-                    .title("Center")
+                    .title(I18n.text("actions.BattlePanel.center"))
                     .actionListener(
                         () ->
                             getMap()
@@ -324,65 +346,90 @@ public final class BattlePanel extends ActionPanel {
     return fightBattleMessage;
   }
 
-  /** Ask user which territory to bombard with a given unit. */
-  public @Nullable Territory getBombardment(
-      final Unit unit, final Territory unitTerritory, final Collection<Territory> territories) {
-    final Supplier<SelectTerritoryComponent> action =
-        () -> {
-          final var panel = new SelectTerritoryComponent(unitTerritory, territories, map);
-          final String unitName = unit.getType().getName() + " in " + unitTerritory;
-          panel.setLabelText("Which territory should " + unitName + " bombard?");
-          return panel;
-        };
+  /**
+   * Asks which territories the ships of a sea zone bombard.
+   *
+   * @param chosenTargets see {@link BombardmentPlan.Chooser}
+   * @return the target of each bombarding ship; ships that do not bombard are absent
+   */
+  public Map<Unit, Territory> getBombardment(
+      final Territory seaZone,
+      final Collection<Unit> ships,
+      final Collection<Territory> targets,
+      final Map<Unit, Territory> chosenTargets) {
+    final Map<Territory, Integer> shipLimits = getBombardmentLimits(ships, targets, chosenTargets);
+    final Supplier<BombardmentComponent> action =
+        () -> new BombardmentComponent(seaZone, ships, targets, shipLimits, chosenTargets, map);
     return Interruptibles.awaitResult(() -> SwingAction.invokeAndWaitResult(action))
         .result
-        .map(
-            panel -> {
-              int choice =
-                  EventThreadJOptionPane.showOptionDialog(
-                      this,
-                      panel,
-                      "Bombardment Territory Selection",
-                      JOptionPane.OK_CANCEL_OPTION,
-                      JOptionPane.PLAIN_MESSAGE,
-                      null,
-                      new String[] {"OK", "None"},
-                      null,
-                      getMap().getUiContext().getCountDownLatchHandler());
-              if (choice != JOptionPane.OK_OPTION) {
-                // User selected the "None" option.
-                return null;
-              }
-              return panel.getSelection();
-            })
-        .orElse(null);
+        .filter(
+            panel ->
+                EventThreadJOptionPane.showOptionDialog(
+                        this,
+                        panel,
+                        I18n.text("actions.BattlePanel.bombardTerritoryTitle"),
+                        JOptionPane.OK_CANCEL_OPTION,
+                        JOptionPane.PLAIN_MESSAGE,
+                        null,
+                        new String[] {"OK", I18n.text("actions.BattlePanel.bombardNone")},
+                        null,
+                        getMap().getUiContext().getCountDownLatchHandler())
+                    == JOptionPane.OK_OPTION)
+        .map(BombardmentComponent::getShipTargets)
+        .orElse(Map.of());
+  }
+
+  private Map<Territory, Integer> getBombardmentLimits(
+      final Collection<Unit> ships,
+      final Collection<Territory> targets,
+      final Map<Unit, Territory> chosenTargets) {
+    try (GameData.Unlocker ignored = getData().acquireReadLock()) {
+      if (!Properties.getShoreBombardPerGroundUnitRestricted(getData().getProperties())) {
+        return Map.of();
+      }
+      return BombardmentAllocation.getOneShipPerLandedUnitLimits(
+          CollectionUtils.getAny(ships).getOwner(), ships, targets, chosenTargets);
+    }
   }
 
   public boolean getAttackSubs(final Territory terr) {
     getMap().centerOn(terr);
     return EventThreadJOptionPane.showConfirmDialog(
-        null, "Attack submarines in " + terr.toString() + "?", "Attack", ConfirmDialogType.YES_NO);
+        null,
+        I18n.text("actions.BattlePanel.attackSubs", terr),
+        I18n.text("actions.BattlePanel.attack"),
+        ConfirmDialogType.YES_NO,
+        getMap().getUiContext().getCountDownLatchHandler());
   }
 
   public boolean getAttackTransports(final Territory terr) {
     getMap().centerOn(terr);
     return EventThreadJOptionPane.showConfirmDialog(
-        null, "Attack transports in " + terr.toString() + "?", "Attack", ConfirmDialogType.YES_NO);
+        null,
+        I18n.text("actions.BattlePanel.attackTransports", terr),
+        I18n.text("actions.BattlePanel.attack"),
+        ConfirmDialogType.YES_NO,
+        getMap().getUiContext().getCountDownLatchHandler());
   }
 
   public boolean getAttackUnits(final Territory terr) {
     getMap().centerOn(terr);
     return EventThreadJOptionPane.showConfirmDialog(
-        null, "Attack units in " + terr.toString() + "?", "Attack", ConfirmDialogType.YES_NO);
+        null,
+        I18n.text("actions.BattlePanel.attackUnits", terr),
+        I18n.text("actions.BattlePanel.attack"),
+        ConfirmDialogType.YES_NO,
+        getMap().getUiContext().getCountDownLatchHandler());
   }
 
   public boolean getShoreBombard(final Territory terr) {
     getMap().centerOn(terr);
     return EventThreadJOptionPane.showConfirmDialog(
         null,
-        "Conduct naval bombard in " + terr.toString() + "?",
-        "Bombard",
-        ConfirmDialogType.YES_NO);
+        I18n.text("actions.BattlePanel.bombardQuestion", terr),
+        I18n.text("actions.BattlePanel.bombard"),
+        ConfirmDialogType.YES_NO,
+        getMap().getUiContext().getCountDownLatchHandler());
   }
 
   public void casualtyNotification(
@@ -518,7 +565,7 @@ public final class BattlePanel extends ActionPanel {
           EventThreadJOptionPane.showOptionDialog(
               getRootPane(),
               panel,
-              hit.getName() + " select casualties",
+              I18n.text("actions.CasualtySelection.title", hit.getName()),
               JOptionPane.OK_OPTION,
               JOptionPane.PLAIN_MESSAGE,
               null,

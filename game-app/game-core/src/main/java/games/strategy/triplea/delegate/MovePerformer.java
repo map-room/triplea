@@ -17,6 +17,7 @@ import games.strategy.triplea.attachments.TerritoryAttachment;
 import games.strategy.triplea.attachments.UnitAttachment;
 import games.strategy.triplea.delegate.battle.AirBattle;
 import games.strategy.triplea.delegate.battle.BattleTracker;
+import games.strategy.triplea.delegate.battle.FinishedBattle;
 import games.strategy.triplea.delegate.battle.IBattle;
 import games.strategy.triplea.delegate.battle.IBattle.BattleType;
 import games.strategy.triplea.delegate.move.validation.MoveValidator;
@@ -156,8 +157,6 @@ public class MovePerformer implements Serializable {
             final Predicate<Territory> mustFightThrough = getMustFightThroughMatch(gamePlayer);
             final Collection<Unit> arrived =
                 Collections.unmodifiableList(CollectionUtils.intersection(units, arrivingUnits));
-            // Reset Optional
-            arrivingUnits = new ArrayList<>();
             final Collection<Unit> arrivedCopyForBattles = new ArrayList<>(arrived);
             final Map<Unit, Unit> transporting =
                 route.isSeaLoad()
@@ -401,8 +400,8 @@ public class MovePerformer implements Serializable {
           getTransportsAndTransportableUnits(transporting, dependentAirTransportableUnits);
       // any pending battles in the unloading zone?
       final BattleTracker tracker = getBattleTracker();
-      final boolean pendingBattleAtStart =
-          tracker.getPendingBattle(route.getStart(), BattleType.NORMAL) != null;
+      final var battle = tracker.getPendingBattle(route.getStart(), BattleType.NORMAL);
+      final boolean pendingBattleAtStart = battle != null && !(battle instanceof FinishedBattle);
       CollectionUtils.getMatches(units, Matches.unitIsAir().negate())
           .forEach(
               unit -> {

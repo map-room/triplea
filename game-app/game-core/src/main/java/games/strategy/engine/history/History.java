@@ -7,14 +7,14 @@ import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
 import java.io.Serial;
 import java.util.ArrayList;
-import java.util.Enumeration;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
-import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.MutableTreeNode;
 import javax.swing.tree.TreeNode;
@@ -38,7 +38,10 @@ public class History extends DefaultTreeModel {
   private HistoryView panel;
   // Index which will come next in history from where we are. Only valid if seekingEnabled is true.
   private int nextChangeIndex;
-  private boolean seekingEnabled = false;
+  // The node we are looking at. Only valid if seekingEnabled is true.
+  private HistoryNode viewedNode;
+  // Volatile, and set after viewedNode: the thread that draws the map reads both at any time.
+  private volatile boolean seekingEnabled = false;
 
   public History(final GameData data) {
     super(new RootHistoryNode("Game History"));
@@ -66,10 +69,10 @@ public class History extends DefaultTreeModel {
     Preconditions.checkState(!seekingEnabled);
     this.panel = panel;
     nextChangeIndex = changes.size();
+    viewedNode = getLastNode();
     seekingEnabled = true;
-    HistoryNode lastNode = getLastNode();
-    gotoNode(lastNode);
-    return lastNode;
+    gotoNode(viewedNode);
+    return viewedNode;
   }
 
   public void goToEnd() {
@@ -133,44 +136,109 @@ public class History extends DefaultTreeModel {
         gameData.performChange(getDeltaTo(nodeNextChangeIndex));
         nextChangeIndex = nodeNextChangeIndex;
       }
+      viewedNode = node;
+    }
+  }
+
+  /// Changes the game state to the start of {@code node} or, if it has no children, to right after
+  /// it. This keeps chronological order when moving through all nodes one by one.
+  public synchronized void gotoStartOfNode(final HistoryNode node) {
+    gotoNode(getNearestLeafAtOrBefore(node).orElse((HistoryNode) getRoot()));
+    viewedNode = node;
+  }
+
+  /// Runs {@code action} with the game state as it was when {@code node} was added, then restores
+  /// the current state. For nodes other than an {@link EventChild}, runs it on the current state.
+  ///
+  /// The game data really changes while {@code action} runs, so it must read what it needs before
+  /// returning, and must not change the game data itself. Requires seeking to be enabled.
+  public synchronized void runAtTimeOf(final HistoryNode node, final Runnable action) {
+    assertCorrectThread();
+    if (!(node instanceof EventChild child)) {
+      action.run();
+      return;
+    }
+    try (GameData.Unlocker ignored = gameData.acquireWriteLock()) {
+      final Change delta = getDeltaTo(child.getChangeIndex());
+      gameData.performChange(delta);
+      try {
+        action.run();
+      } finally {
+        gameData.performChange(delta.invert());
+      }
     }
   }
 
   /// Changes the game state to reflect the historical state at {@code removeAfterNode}, and then
   /// removes all changes that occurred after this node.
+  ///
+  /// A round or step that has children stays, without them, at the state it started with. An event
+  /// that has children counts as not yet happened, so it stays only if it changed nothing. The node
+  /// may belong to the history this one was copied from.
   public synchronized void removeAllHistoryAfterNode(final HistoryNode removeAfterNode) {
     assertCorrectThread();
-    if (!seekingEnabled) {
-      seekingEnabled = true;
-    }
-    HistoryNode targetNode =
-        getNearestLeafAtOrBefore(removeAfterNode).orElse((HistoryNode) getRoot());
-    gotoNode(targetNode);
+    final HistoryNode lastNode =
+        removeAfterNode.isRoot() && !removeAfterNode.isLeaf()
+            ? (HistoryNode) removeAfterNode.getFirstChild()
+            : removeAfterNode;
+    final int cutIndex =
+        lastNode instanceof IndexedHistoryNode indexedNode && !lastNode.isLeaf()
+            ? indexedNode.getChangeStartIndex()
+            : getNextChangeIndexAfter(lastNode);
+    final Set<TreeNode> nodesToKeep = getNodesToKeepAtCut(lastNode, cutIndex);
     try (GameData.Unlocker ignored = gameData.acquireWriteLock()) {
+      gameData.performChange(getDeltaTo(cutIndex));
+      nextChangeIndex = cutIndex;
       if (changes.size() > nextChangeIndex) {
         changes.subList(nextChangeIndex, changes.size()).clear();
       }
       final List<HistoryNode> nodesToRemove =
-          collectNodesFromChange((HistoryNode) getRoot(), nextChangeIndex);
+          collectNodesFromChange((HistoryNode) getRoot(), nextChangeIndex, nodesToKeep);
       removeNodesFromTheirParents(nodesToRemove);
+      // removeAfterNode can belong to the history this one was copied from
+      viewedNode = getLastChildInternal((HistoryNode) getRoot());
+      seekingEnabled = true;
     }
   }
 
+  /// Returns the nodes of this history that start at {@code cutIndex} and come no later than {@code
+  /// lastNode}. Only their order tells, as nodes without changes share their start index with the
+  /// nodes after them. They are counted from that index on, not from the root, because a copy can
+  /// have extra nodes: reading a history adds an event for a change made outside of any.
+  private Set<TreeNode> getNodesToKeepAtCut(final HistoryNode lastNode, final int cutIndex) {
+    final boolean isUndone =
+        lastNode instanceof Event && getNextChangeIndexAfter(lastNode) > cutIndex;
+    final List<TreeNode> nodes =
+        Collections.list(((HistoryNode) lastNode.getRoot()).preorderEnumeration());
+    final long countToKeep =
+        nodes.subList(0, nodes.indexOf(lastNode) + (isUndone ? 0 : 1)).stream()
+            .filter(node -> startsAt(node, cutIndex))
+            .count();
+    return Collections.list(((HistoryNode) getRoot()).preorderEnumeration()).stream()
+        .filter(node -> startsAt(node, cutIndex))
+        .limit(countToKeep)
+        .collect(Collectors.toSet());
+  }
+
+  private static boolean startsAt(final TreeNode node, final int changeIndex) {
+    return node instanceof IndexedHistoryNode indexedNode
+        && indexedNode.getChangeStartIndex() == changeIndex;
+  }
+
   private List<HistoryNode> collectNodesFromChange(
-      HistoryNode startNode, int startChangeIndexToCollect) {
+      HistoryNode startNode, int startChangeIndexToCollect, Set<TreeNode> nodesToKeep) {
     final List<HistoryNode> nodesAfter = new ArrayList<>();
 
     Iterator<TreeNode> subNodeIterator = startNode.children().asIterator();
     while (subNodeIterator.hasNext()) {
       if (subNodeIterator.next() instanceof IndexedHistoryNode subIndexNode) {
-        if (subIndexNode.getChangeStartIndex() >= startChangeIndexToCollect) {
+        if (subIndexNode.getChangeStartIndex() >= startChangeIndexToCollect
+            && !nodesToKeep.contains(subIndexNode)) {
           nodesAfter.add(subIndexNode);
           continue;
         }
-        int changeEndIndex = subIndexNode.getNextChangeIndexAfter();
-        if (changeEndIndex < 0 || startChangeIndexToCollect < changeEndIndex) {
-          nodesAfter.addAll(collectNodesFromChange(subIndexNode, startChangeIndexToCollect));
-        }
+        nodesAfter.addAll(
+            collectNodesFromChange(subIndexNode, startChangeIndexToCollect, nodesToKeep));
       }
     }
 
@@ -210,23 +278,26 @@ public class History extends DefaultTreeModel {
   /// Returns the current player, accounting for the fact that we may be looking at a previous node
   /// in history, unlike {@code data.getSequence().getStep().getPlayerId()}.
   public Optional<GamePlayer> getCurrentPlayer() {
-    Optional<GamePlayer> optionalCurrentPlayer = Optional.empty();
-    final Enumeration<?> enumeration = ((DefaultMutableTreeNode) getRoot()).preorderEnumeration();
-    while (enumeration.hasMoreElements()) {
-      final HistoryNode node = (HistoryNode) enumeration.nextElement();
-      if (node instanceof Step step) {
-        optionalCurrentPlayer = step.getPlayerId();
-      }
-      if (node.isLeaf()) {
-        // Don't do this logic on non-leaf nodes as getNextChangeIndexAfter() will return
-        // the next change after this non-leaf, skipping all the child nodes.
-        int nodeNextChangeIndex = getNextChangeIndexAfter(node);
-        if (seekingEnabled && nodeNextChangeIndex > nextChangeIndex) {
-          break;
-        }
+    // The game thread adds and removes nodes under the write lock while the UI calls this.
+    try (GameData.Unlocker ignored = gameData.acquireReadLock()) {
+      final HistoryNode node =
+          seekingEnabled ? viewedNode : getLastChildInternal((HistoryNode) getRoot());
+      return getStep(node).flatMap(Step::getPlayerId);
+    }
+  }
+
+  /// Returns the step that {@code node} belongs to. For a round or the root, that is its first
+  /// step, or the step before it if it has none yet.
+  private static Optional<Step> getStep(final HistoryNode node) {
+    for (TreeNode ancestor = node; ancestor != null; ancestor = ancestor.getParent()) {
+      if (ancestor instanceof Step step) {
+        return Optional.of(step);
       }
     }
-    return optionalCurrentPlayer;
+    if (node.isLeaf()) {
+      return Optional.ofNullable((HistoryNode) node.getPreviousLeaf()).flatMap(History::getStep);
+    }
+    return getStep((HistoryNode) node.getFirstChild());
   }
 
   public Optional<HistoryNode> getNearestLeafAtOrBefore(HistoryNode node) {

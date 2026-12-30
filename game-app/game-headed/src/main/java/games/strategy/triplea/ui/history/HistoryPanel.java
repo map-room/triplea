@@ -3,6 +3,7 @@ package games.strategy.triplea.ui.history;
 import com.google.common.base.Preconditions;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
+import games.strategy.engine.framework.I18n;
 import games.strategy.engine.history.HistoryNode;
 import games.strategy.engine.history.HistoryView;
 import games.strategy.engine.history.Step;
@@ -98,10 +99,10 @@ public class HistoryPanel extends JPanel implements HistoryView {
     scroll.setViewportBorder(null);
     add(scroll, BorderLayout.CENTER);
 
-    final JButton previousButton = new JButton("<-Back");
+    final JButton previousButton = new JButton(I18n.text("calc.HistoryPanel.back"));
     previousButton.addMouseListener(mouseFocusListener);
     previousButton.addActionListener(e -> previous());
-    final JButton nextButton = new JButton("Next->");
+    final JButton nextButton = new JButton(I18n.text("calc.HistoryPanel.next"));
     nextButton.addMouseListener(mouseFocusListener);
     nextButton.addActionListener(e -> next());
     final JPanel buttons = new JPanel();
@@ -260,11 +261,7 @@ public class HistoryPanel extends JPanel implements HistoryView {
 
   private void gotoNode(final HistoryNode node) {
     EventThreadChecks.ensureOnEventDispatchThread();
-    // If this is not a leaf node, set the game state to the last leaf node before it. This way,
-    // selecting something like "Round 3" shows the state at the start of the round, which ensures
-    // chronological order when moving up/down the nodes using arrow keys even if some are expanded.
-    Optional<HistoryNode> target = data.getHistory().getNearestLeafAtOrBefore(node);
-    data.getHistory().gotoNode(target.orElse((HistoryNode) node.getRoot()));
+    data.getHistory().gotoStartOfNode(node);
 
     if (details != null) {
       details.render(node);
@@ -350,11 +347,15 @@ public class HistoryPanel extends JPanel implements HistoryView {
     if (!mouseOverPanel) {
       // make sure we undo our change of the lock property
 
-      gotoNode(last);
       if (lastParent == null) {
         lastParent = tree.getSelectionPath();
       }
-      tree.setSelectionPath(path);
+      if (path.equals(tree.getSelectionPath())) {
+        gotoNode(last);
+      } else {
+        // The selection listener goes to the node.
+        tree.setSelectionPath(path);
+      }
       collapseExpanded(path);
       collapseUpFromLastParent(parent);
       // null if any component in the path is hidden

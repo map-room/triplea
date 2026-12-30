@@ -296,7 +296,7 @@ public abstract class AbstractProAi extends AbstractAi {
       final GameData data,
       final GamePlayer player) {
     final Instant start = Instant.now();
-    ProLogUi.notifyStartOfRound(data.getSequence().getRound(), player.getName());
+    ProLogUi.notifyStartOfRound(data, player);
     initializeData();
     prepareData(data);
     boolean didCombatMove = false;
@@ -337,8 +337,12 @@ public abstract class AbstractProAi extends AbstractAi {
       final GameData data,
       final GamePlayer player) {
     final long start = System.currentTimeMillis();
-    ProLogUi.notifyStartOfRound(data.getSequence().getRound(), player.getName());
+    ProLogUi.notifyStartOfRound(data, player);
     initializeData();
+    // The game skips a step in which the player can't do anything, so an earlier turn's plan may
+    // still be there.
+    discardStoredMovePlans();
+    storedPoliticalActions = null;
     if (pusToSpend <= 0) {
       return;
     }
@@ -393,7 +397,7 @@ public abstract class AbstractProAi extends AbstractAi {
       final int nextStepIndex = sequence.getStepIndex() + 1;
       final List<GameStep> gameSteps = getGameStepsForPlayer(dataCopy, playerCopy, nextStepIndex);
       for (final GameStep step : gameSteps) {
-        sequence.setRoundAndStep(sequence.getRound(), step.getDisplayName(), step.getPlayerId());
+        sequence.setStepIndex(sequence.getSteps().indexOf(step));
         final String stepName = step.getName();
         ProLogger.info("Simulating phase: " + stepName);
         if (GameStep.isNonCombatMoveStepName(stepName)) {
@@ -424,7 +428,8 @@ public abstract class AbstractProAi extends AbstractAi {
             }
             final GamePlayer playerCopy2 = dataCopy2.getPlayerList().getPlayerId(player.getName());
             proData.initializeSimulation(this, dataCopy2, playerCopy2);
-            ProSimulateTurnUtils.simulateBattles(proData, dataCopy2, playerCopy2, bridge, calc);
+            ProSimulateTurnUtils.simulateBattles(
+                proData, dataCopy2, playerCopy2, bridge, calc, storedStrafeRetreats);
             proData.initializeSimulation(this, dataCopy2, playerCopy2);
             Map<Territory, ProTerritory> factoryMoveMap =
                 nonCombatMoveAi.simulateNonCombatMove(moveDel);
@@ -435,7 +440,8 @@ public abstract class AbstractProAi extends AbstractAi {
           }
         } else if (GameStep.isBattleStepName(stepName)) {
           proData.initializeSimulation(this, dataCopy, playerCopy);
-          ProSimulateTurnUtils.simulateBattles(proData, dataCopy, playerCopy, bridge, calc);
+          ProSimulateTurnUtils.simulateBattles(
+              proData, dataCopy, playerCopy, bridge, calc, storedStrafeRetreats);
         } else if (GameStep.isPlaceStepName(stepName) || GameStep.isEndTurnStepName(stepName)) {
           proData.initializeSimulation(this, dataCopy, player);
           storedPurchaseTerritories = purchaseAi.purchase(purchaseDelegate, data);
@@ -447,14 +453,17 @@ public abstract class AbstractProAi extends AbstractAi {
             // in simulation would speculate additional wars, inflating attack-option scoring.
             continue;
           }
-          proData.initializeSimulation(this, dataCopy, player);
+          proData.initializeSimulation(this, dataCopy, playerCopy);
           // Can only do politics if this player still owns its capital.
           if (proData.getMyCapital() == null || proData.getMyCapital().isOwnedBy(player)) {
             final PoliticsDelegate politicsDelegate = dataCopy.getPoliticsDelegate();
             politicsDelegate.setDelegateBridgeAndPlayer(bridge);
             final List<PoliticalActionAttachment> actions = politicsAi.politicalActions();
             if (storedPoliticalActions == null) {
-              storedPoliticalActions = actions;
+              storedPoliticalActions =
+                  actions.stream()
+                      .map(action -> PoliticalActionAttachment.get(player, action.getNameOrThrow()))
+                      .toList();
             }
             // The wars just declared on the copy lift movement restrictions that the XML lifts
             // with a trigger ("before:<nation>CombatMove"); the copy's combat move is next, and
@@ -865,7 +874,7 @@ public abstract class AbstractProAi extends AbstractAi {
       final GameState data,
       final GamePlayer player) {
     final long start = System.currentTimeMillis();
-    ProLogUi.notifyStartOfRound(data.getSequence().getRound(), player.getName());
+    ProLogUi.notifyStartOfRound(data, player);
     initializeData();
     purchaseAi.place(storedPurchaseTerritories, placeDelegate);
     storedPurchaseTerritories = null;
@@ -912,14 +921,7 @@ public abstract class AbstractProAi extends AbstractAi {
         && battle.getBattleRound() >= strafeRounds
         && !possibleTerritories.isEmpty()
         && proData.isBeta()) {
-      // Retreat to the territory holding the most of my units
-      final Territory to =
-          possibleTerritories.stream()
-              .max(
-                  Comparator.comparingInt(
-                      (Territory r) ->
-                          r.getUnitCollection().countMatches(Matches.unitIsOwnedBy(player))))
-              .orElseThrow();
+      final Territory to = ProBattleUtils.strafeRetreatTerritory(possibleTerritories, player);
       ProLogger.info(
           player.getName()
               + " strafing: retreating from "

@@ -4,6 +4,7 @@ import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.UnitType;
+import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.battle.BattleResults;
 import games.strategy.triplea.util.TuvCostsCalculator;
 import games.strategy.triplea.util.TuvUtils;
@@ -74,23 +75,15 @@ public class ListBackedAggregateResults extends AggregateResults {
   }
 
   private Optional<BattleResults> getBattleResultsClosestToAverage() {
-    // Both averages are constants of the whole result set, but they used to be read from inside
-    // the comparator key extractor. Comparator#comparingDouble re-runs that extractor on both
-    // operands of every comparison, so a min() over n results recomputed each average O(n) times
-    // — and each recomputation is itself an O(n) stream that allocates a fresh double[n] and runs
-    // a full Mean. That made choosing the representative battle O(n^2) in the simulation count,
-    // and it was ~7% of all sidecar CPU (map-room#3698). Hoisting them leaves every comparison
-    // key bit-identical, so min() still selects the same result.
-    final double averageAttackingUnitsLeft = getAverageAttackingUnitsLeft();
-    final double averageDefendingUnitsLeft = getAverageDefendingUnitsLeft();
+    final double averageAttackersLeft = getAverageAttackingUnitsLeft();
+    final double averageDefendersLeft = getAverageDefendingUnitsLeft();
     return results.stream()
         .min(
             Comparator.comparingDouble(
                 result ->
-                    Math.abs(result.getRemainingAttackingUnits().size() - averageAttackingUnitsLeft)
+                    Math.abs(result.getRemainingAttackingUnits().size() - averageAttackersLeft)
                         + Math.abs(
-                            result.getRemainingDefendingUnits().size()
-                                - averageDefendingUnitsLeft)));
+                            result.getRemainingDefendingUnits().size() - averageDefendersLeft)));
   }
 
   @Override
@@ -226,5 +219,13 @@ public class ListBackedAggregateResults extends AggregateResults {
   @Override
   public int getRollCount() {
     return results.size();
+  }
+
+  @Override
+  public long getAttackerCaptureCount() {
+    return results.stream()
+        .filter(BattleResults::attackerWon)
+        .filter(r -> r.getRemainingAttackingUnits().stream().anyMatch(Matches.unitIsLand()))
+        .count();
   }
 }

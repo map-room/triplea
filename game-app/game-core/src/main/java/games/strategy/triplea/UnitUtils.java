@@ -34,10 +34,6 @@ import org.triplea.java.collections.IntegerMap;
 public class UnitUtils {
 
   public static Set<UnitType> getUnitTypesFromUnitList(final Collection<Unit> units) {
-    // Collectors.toSet() also produces a default-capacity HashSet, so this is the same set with
-    // the same iteration order — just without the stream pipeline, which showed up in the battle
-    // simulation profile because unitCanParticipateInCombat() calls this for every side of every
-    // round of every simulated battle (map-room#3698).
     final Set<UnitType> types = new HashSet<>();
     for (final Unit unit : units) {
       types.add(unit.getType());

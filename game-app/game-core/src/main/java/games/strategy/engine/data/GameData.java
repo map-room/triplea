@@ -8,12 +8,16 @@ import games.strategy.engine.data.properties.GameProperties;
 import games.strategy.engine.delegate.IDelegate;
 import games.strategy.engine.framework.GameDataManager;
 import games.strategy.engine.framework.IGameLoader;
+import games.strategy.engine.history.Event;
+import games.strategy.engine.history.EventChild;
 import games.strategy.engine.history.History;
+import games.strategy.engine.history.HistoryNode;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.TripleA;
 import games.strategy.triplea.delegate.AbstractMoveDelegate;
 import games.strategy.triplea.delegate.AbstractPlaceDelegate;
 import games.strategy.triplea.delegate.EndRoundDelegate;
+import games.strategy.triplea.delegate.InitializationDelegate;
 import games.strategy.triplea.delegate.PoliticsDelegate;
 import games.strategy.triplea.delegate.TechTracker;
 import games.strategy.triplea.delegate.TechnologyDelegate;
@@ -273,6 +277,48 @@ public class GameData implements Serializable, GameState {
     delegates.put(delegate.getName(), delegate);
   }
 
+  /// Sets how often each step has run to what it was at the current round and step, for a game that
+  /// was taken back there.
+  public void resetStepRunCounts() {
+    final HistoryNode lastNode = getHistory().getLastNode();
+    final boolean isCurrentStepPartlyPlayed =
+        lastNode instanceof Event || lastNode instanceof EventChild;
+    final GameStep currentStep = sequence.getStep();
+    final int round = sequence.getRound() - sequence.getRoundOffset();
+    // each step comes up once a round
+    int timesFinished = round;
+    for (final GameStep step : sequence) {
+      final boolean isPartlyPlayed = step == currentStep && isCurrentStepPartlyPlayed;
+      if (step == currentStep) {
+        timesFinished--;
+      }
+      // The last run is not repeated: a one-time bid would be paid twice.
+      final boolean isUsedUp = isPartlyPlayed && step.getMaxRunCount() == round;
+      step.setRunCount(isUsedUp ? round : Math.max(0, timesFinished));
+      if (!step.hasRun()
+          && !isPartlyPlayed
+          && step.getDelegate() instanceof InitializationDelegate setup) {
+        // The old one remembers that it has set up the game, and would not do so again.
+        addDelegate(newDelegateLike(setup));
+      }
+    }
+  }
+
+  /// Replaces all delegates by new ones, which remember nothing of what they did in this game.
+  public void resetDelegates() {
+    delegates.replaceAll((name, delegate) -> newDelegateLike(delegate));
+  }
+
+  private static IDelegate newDelegateLike(final IDelegate delegate) {
+    try {
+      final IDelegate newDelegate = delegate.getClass().getDeclaredConstructor().newInstance();
+      newDelegate.initialize(delegate.getName(), delegate.getDisplayName());
+      return newDelegate;
+    } catch (final ReflectiveOperationException e) {
+      throw new IllegalStateException("Failed to create delegate " + delegate.getName(), e);
+    }
+  }
+
   public Optional<IDelegate> getDelegateOptional(final String name) {
     return Optional.ofNullable(delegates.get(name));
   }
@@ -286,15 +332,11 @@ public class GameData implements Serializable, GameState {
   }
 
   @Override
-  public UnitHolder getUnitHolder(final String name, final String type) {
-    switch (type) {
-      case UnitHolder.PLAYER:
-        return playerList.getPlayerId(name);
-      case UnitHolder.TERRITORY:
-        return map.getTerritoryOrNull(name);
-      default:
-        throw new IllegalStateException("Invalid type: " + type);
-    }
+  public UnitHolder getUnitHolder(final String name, final UnitHolderType type) {
+    return switch (type) {
+      case UnitHolderType.PLAYER -> playerList.getPlayerId(name);
+      case UnitHolderType.TERRITORY -> map.getTerritoryOrNull(name);
+    };
   }
 
   @Override

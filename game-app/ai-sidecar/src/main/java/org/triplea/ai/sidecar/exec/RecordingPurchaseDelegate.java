@@ -60,8 +60,13 @@ public final class RecordingPurchaseDelegate extends PurchaseDelegate {
    */
   @Override
   public @Nullable String purchaseRepair(final Map<Unit, IntegerMap<RepairRule>> productionRules) {
-    productionRules.forEach(
-        (unit, rules) -> capturedRepair.computeIfAbsent(unit, u -> new IntegerMap<>()).add(rules));
-    return super.purchaseRepair(productionRules);
+    final String error = super.purchaseRepair(productionRules);
+    // ProAI asks for fewer points until the delegate accepts, so capture only what it accepted.
+    if (error == null) {
+      productionRules.forEach(
+          (unit, rules) ->
+              capturedRepair.computeIfAbsent(unit, u -> new IntegerMap<>()).add(rules));
+    }
+    return error;
   }
 }

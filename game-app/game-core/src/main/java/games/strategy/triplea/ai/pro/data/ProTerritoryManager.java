@@ -8,6 +8,7 @@ import games.strategy.engine.data.GameState;
 import games.strategy.engine.data.Route;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.data.UnitType;
 import games.strategy.engine.data.util.BreadthFirstSearch;
 import games.strategy.triplea.Properties;
 import games.strategy.triplea.ai.pro.ProData;
@@ -1078,6 +1079,8 @@ public class ProTerritoryManager {
     for (final Territory myUnitTerritory : myUnitTerritories) {
       // Find my air units that have movement left
       final List<Unit> myAirUnits = myUnitTerritory.getMatches(unitMatch);
+      // Units of one type share routes, since canals and movement costs only look at the type
+      final Map<UnitType, Map<Territory, Optional<Route>>> routes = new HashMap<>();
 
       // Check each air unit individually since they can have different ranges
       for (final Unit myAirUnit : myAirUnits) {
@@ -1100,8 +1103,13 @@ public class ProTerritoryManager {
 
         for (final Territory potentialTerritory : potentialTerritories) {
           final Optional<Route> optionalRoute =
-              gameMap.getRouteForUnit(
-                  myUnitTerritory, potentialTerritory, canFlyOverMatch, myAirUnit, player);
+              routes
+                  .computeIfAbsent(myAirUnit.getType(), type -> new HashMap<>())
+                  .computeIfAbsent(
+                      potentialTerritory,
+                      to ->
+                          gameMap.getRouteForUnit(
+                              myUnitTerritory, to, canFlyOverMatch, myAirUnit, player));
           if (optionalRoute.isEmpty()
               || !ProMatches.routeAllowsUnit(optionalRoute.get(), myAirUnit)
               || (!isCheckingEnemyAttacks
@@ -1212,17 +1220,14 @@ public class ProTerritoryManager {
             // present
             boolean haveUnitsToTransport = false;
             final Set<Territory> loadFromTerritories = new HashSet<>();
-            if (!transport.getTransporting(transportTerritory).isEmpty()) {
+            final List<Unit> cargo = transport.getTransporting(transportTerritory);
+            if (!cargo.isEmpty()) {
               haveUnitsToTransport = true;
-              // Pre-loaded transport: cargo is already aboard from a prior round.
-              // Use 'from' (the current sea zone) as the load territory so that
-              // addTerritories(unloadTerritories, loadFromTerritories) produces a non-empty
-              // value set, preventing the entry from being pruned by
-              // transportMap.values().removeIf(Collection::isEmpty). The sea zone is also
-              // added to seaTransportMap so the downstream sea-staging check can match it.
-              // getUnitsToTransportFromTerritories ignores loadFromTerritories for pre-loaded
-              // transports (it returns transport.getTransporting() early) so this is safe.
-              loadFromTerritories.add(from);
+              // Cargo unloads together, and one unit that can't move in combat bars it all
+              if (!isCombatMove
+                  || cargo.stream().noneMatch(Matches.unitCanNotMoveDuringCombatMove())) {
+                loadFromTerritories.add(transportTerritory);
+              }
             } else if (Matches.territoryHasEnemySeaUnits(player).negate().test(from)
                 && (isCheckingEnemyAttacks || ProMatches.transportCanLoad().test(transport))) {
               int capacity = transport.getUnitAttachment().getTransportCapacity();

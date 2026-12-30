@@ -3,20 +3,26 @@ package games.strategy.triplea.ai.pro;
 import static games.strategy.triplea.delegate.GameDataTestUtil.addTo;
 import static games.strategy.triplea.delegate.GameDataTestUtil.british;
 import static games.strategy.triplea.delegate.GameDataTestUtil.germans;
+import static games.strategy.triplea.delegate.GameDataTestUtil.makeGameLowLuck;
 import static games.strategy.triplea.delegate.GameDataTestUtil.removeFrom;
 import static games.strategy.triplea.delegate.GameDataTestUtil.russians;
 import static games.strategy.triplea.delegate.GameDataTestUtil.territory;
 import static games.strategy.triplea.delegate.GameDataTestUtil.unitType;
+import static games.strategy.triplea.delegate.MockDelegateBridge.advanceToStep;
+import static games.strategy.triplea.delegate.MockDelegateBridge.newDelegateBridge;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import games.strategy.engine.data.GameData;
+import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.MoveDescription;
 import games.strategy.engine.data.MutableProperty;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.delegate.IDelegateBridge;
+import games.strategy.engine.player.PlayerBridge;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.ai.pro.data.ProBattleResult;
 import games.strategy.triplea.ai.pro.data.ProTerritory;
@@ -24,6 +30,7 @@ import games.strategy.triplea.ai.pro.simulate.ProSimulateTurnUtils;
 import games.strategy.triplea.attachments.PlayerAttachment;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.remote.IMoveDelegate;
+import games.strategy.triplea.settings.ClientSetting;
 import games.strategy.triplea.xml.TestMapGameData;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -31,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.sonatype.goodies.prefs.memory.MemoryPreferences;
 
 class ProCombatMoveAiTest {
   private final GameData gameData = TestMapGameData.LHTR.getGameData();
@@ -216,6 +224,70 @@ class ProCombatMoveAiTest {
 
     assertThat(prioritized).containsExactly(retake);
     assertThat(retake.getUnits()).hasSize(6);
+  }
+
+  @Test
+  void hardBetaRetakesItsCapitalWithALanding() {
+    gameData.getMap().getTerritories().forEach(t -> removeFrom(t, t.getUnits()));
+    final GamePlayer british = british(gameData);
+    final Territory unitedKingdom = territory("United Kingdom", gameData);
+    final Territory norway = territory("Norway", gameData);
+    unitedKingdom.setOwner(germans(gameData));
+    norway.setOwner(british);
+    addTo(unitedKingdom, unitType("infantry", gameData).create(1, germans(gameData)));
+    addTo(norway, unitType("armour", gameData).create(4, british));
+    addTo(territory("3 Sea Zone", gameData), unitType("transport", gameData).create(4, british));
+
+    moveBritishInCombat(new ProAi("British", "Hard Beta (AI)", true));
+
+    assertThat(unitedKingdom.getMatches(Matches.unitIsOwnedBy(british))).isNotEmpty();
+  }
+
+  /// The infantry and tank that take Norway hold it against the one German tank that can reach it,
+  /// but wouldn't if the British battleships fired at them.
+  @Test
+  void ownBattleshipsAreNotCountedInTheEnemysCounterAttack() {
+    makeGameLowLuck(gameData);
+    final GamePlayer british = british(gameData);
+    final Territory norway = territory("Norway", gameData);
+    final Territory belorussia = territory("Belorussia", gameData);
+    final Territory unitedKingdom = territory("United Kingdom", gameData);
+    for (final Territory t : gameData.getMap().getTerritories()) {
+      removeFrom(t, t.getUnits());
+      if (!t.isWater() && !t.getOwner().isNull()) {
+        t.setOwner(british);
+      }
+    }
+    norway.setOwner(germans(gameData));
+    belorussia.setOwner(germans(gameData));
+    addTo(belorussia, unitType("armour", gameData).create(1, germans(gameData)));
+    addTo(unitedKingdom, unitType("infantry", gameData).create(1, british));
+    addTo(unitedKingdom, unitType("armour", gameData).create(1, british));
+    addTo(territory("3 Sea Zone", gameData), unitType("transport", gameData).create(1, british));
+    addTo(territory("3 Sea Zone", gameData), unitType("battleship", gameData).create(8, british));
+
+    moveBritishInCombat(new ProAi("British", "Hard (AI)"));
+
+    assertThat(norway.getMatches(Matches.unitIsOwnedBy(british))).hasSize(2);
+  }
+
+  private void moveBritishInCombat(final ProAi ai) {
+    final GamePlayer british = british(gameData);
+    ClientSetting.setPreferences(new MemoryPreferences());
+    final IDelegateBridge bridge = newDelegateBridge(british);
+    advanceToStep(bridge, "britishCombatMove");
+    final IMoveDelegate moveDelegate = gameData.getMoveDelegate();
+    moveDelegate.setDelegateBridgeAndPlayer(bridge);
+    final PlayerBridge playerBridge = mock(PlayerBridge.class);
+    when(playerBridge.getGameData()).thenReturn(gameData);
+    ai.initialize(playerBridge, british);
+
+    try {
+      ai.move(false, moveDelegate, gameData, british);
+    } finally {
+      // The battle calculator is shared by every ProAi; leave no game data behind for other tests.
+      ai.stopGame();
+    }
   }
 
   private Optional<Territory> findAttackNearCapital(

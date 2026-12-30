@@ -557,6 +557,7 @@ class ProNonCombatMoveAi {
         ProSortMoveOptionsUtils.sortUnitMoveOptions(proData, unitMoveMap);
 
     // Set unit with the fewest move options in each territory
+    final List<Territory> defendedTerritories = new ArrayList<>();
     for (final Unit unit : sortedUnitMoveOptions.keySet()) {
       if (Matches.unitIsLand().test(unit)) {
         for (final Territory t : sortedUnitMoveOptions.get(unit)) {
@@ -574,6 +575,10 @@ class ProNonCombatMoveAi {
             moveMap.get(t).addUnit(unit);
             unitMoveMap.remove(unit);
             territoriesToDefendWithOneUnit.remove(t);
+            // Enemies in a contested territory can still attack from it
+            if (Matches.territoryHasNoEnemyUnits(player).test(t)) {
+              defendedTerritories.add(t);
+            }
             ProLogger.debug(t + ", added one land unit: " + unit);
             break;
           }
@@ -585,7 +590,7 @@ class ProNonCombatMoveAi {
     }
 
     // Only return territories that received a defender
-    return territoriesToDefendWithOneUnit;
+    return defendedTerritories;
   }
 
   /**
@@ -1740,7 +1745,8 @@ class ProNonCombatMoveAi {
           final ProTerritory proTerritory = moveMap.get(t);
           if (proTerritory != null && proTerritory.getValue() > maxValue) {
             // Find units to load
-            final Set<Territory> territoriesCanLoadFrom = amphibData.getSeaTransportMap().get(t);
+            final Set<Territory> territoriesCanLoadFrom =
+                new HashSet<>(amphibData.getSeaTransportMap().get(t));
             // Don't transport adjacent units
             territoriesCanLoadFrom.removeAll(data.getMap().getNeighbors(t));
             final List<Unit> amphibUnitsToAdd =
@@ -2797,7 +2803,11 @@ class ProNonCombatMoveAi {
 
       // Transfer stored factory moves to move map
       for (final Territory t : factoryMoveMap.keySet()) {
-        moveMap.get(t).addUnits(factoryMoveMap.get(t).getUnits());
+        final ProTerritory destination = moveMap.get(t);
+        // The plan counted on winning battles, so its destination may still be in enemy hands
+        if (destination != null) {
+          destination.addUnits(factoryMoveMap.get(t).getUnits());
+        }
       }
     }
 
