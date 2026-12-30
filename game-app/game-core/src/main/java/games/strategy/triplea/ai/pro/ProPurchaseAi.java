@@ -974,7 +974,7 @@ class ProPurchaseAi {
                 data, myUnits, ships, needDestroyer, freeDeck, freeLocalDeck));
       }
       final Optional<ProPurchaseOption> selected =
-          ProPurchaseUtils.randomizePurchaseOption(efficiencies, "Fleet First");
+          ProPurchaseUtils.randomizePurchaseOption(proData, efficiencies, "Fleet First");
       if (selected.isEmpty()) {
         break;
       }

@@ -335,7 +335,7 @@ public class ProCombatMoveAi {
           patd.isNeedAmphibUnits()
               && !t.isWater()
               && !ProUtils.isNeutralLand(t)
-              && productionAndIsCapital.production == 0
+              && production == 0
               && ProTerritoryValueUtils.isIsland(player, t);
       double attackValue =
           ProScoring.attackPriority(
