@@ -103,8 +103,6 @@ class ProNonCombatMoveAi {
     ProLogger.info("Starting non-combat move phase");
     chains.clear();
 
-    // Clear per-decision battle-calc cache so this decision starts clean.
-    calc.clearDecisionCache();
 
     // Current data at the start of non-combat move
     data = proData.getData();

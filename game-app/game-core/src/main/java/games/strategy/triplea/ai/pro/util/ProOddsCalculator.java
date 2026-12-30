@@ -16,12 +16,9 @@ import games.strategy.triplea.odds.calculator.IBattleCalculator;
 import games.strategy.triplea.util.TuvUtils;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Predicate;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.triplea.java.collections.CollectionUtils;
 
@@ -29,19 +26,6 @@ import org.triplea.java.collections.CollectionUtils;
 public class ProOddsCalculator {
   /** How close to the capture floor, in percent, a capture estimate gets re-run. */
   private static final double BORDERLINE_CAPTURE_PERCENTAGE = 10;
-
-  /**
-   * Cache key for a single battle-calc invocation within one AI decision. Unit collections are
-   * reduced to UUID sets so repeated calls with the same logical armies hit the cache regardless of
-   * collection type or ordering.
-   */
-  private record BattleCalcKey(
-      Territory territory,
-      Set<UUID> attackerIds,
-      Set<UUID> defenderIds,
-      Set<UUID> bombardIds,
-      boolean checkSubmerge,
-      boolean retreatWhenOnlyAirLeft) {}
 
   private final IBattleCalculator calc;
   private boolean stopped = false;
@@ -62,20 +46,12 @@ public class ProOddsCalculator {
       boolean retreatWhenOnlyAirLeft,
       int retreatAfterRound) {}
 
-  /** Per-decision memoization cache; must be cleared at the start of each AI decision. */
-  private final HashMap<BattleCalcKey, ProBattleResult> decisionCache = new HashMap<>();
-
   public ProOddsCalculator(final IBattleCalculator calc) {
     this.calc = calc;
   }
 
   public void stop() {
     stopped = true;
-  }
-
-  /** Clears the per-decision battle-calc cache. Call once at the start of each AI decision. */
-  public void clearDecisionCache() {
-    decisionCache.clear();
   }
 
   /**
@@ -357,20 +333,6 @@ public class ProOddsCalculator {
       final boolean retreatWhenOnlyAirLeft) {
     final GameData data = t.getData();
 
-    // Check per-decision cache before running expensive Monte Carlo simulations.
-    final BattleCalcKey cacheKey =
-        new BattleCalcKey(
-            t,
-            attackingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
-            defendingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
-            bombardingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
-            checkSubmerge,
-            retreatWhenOnlyAirLeft);
-    final ProBattleResult cached = decisionCache.get(cacheKey);
-    if (cached != null) {
-      return cached;
-    }
-
     final GamePlayer attacker = CollectionUtils.getAny(attackingUnits).getOwner();
     final GamePlayer defender = CollectionUtils.getAny(defendingUnits).getOwner();
 
@@ -483,7 +445,6 @@ public class ProOddsCalculator {
             averageDefendersRemaining,
             results.getAverageBattleRoundsFought(),
             capture);
-    decisionCache.put(cacheKey, result);
     return result;
   }
 
