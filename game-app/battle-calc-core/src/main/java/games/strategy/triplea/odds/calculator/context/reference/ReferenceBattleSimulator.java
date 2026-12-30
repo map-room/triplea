@@ -249,13 +249,20 @@ public class ReferenceBattleSimulator implements BattleSimulator {
     // RemoveUnprotectedUnitsGeneral), before the DEAD reconcile so their cargo cascades into the
     // same drop, and before the end checks and retreat.
     sweepUnescortedTransports(scenario, attackers, defenders);
-    if (stalemate(attackers, defenders)) {
+    if (isLastRound(scenario, round) || stalemate(attackers, defenders)) {
       return true;
     }
     final BattleView view = new BattleView(new Force(attackers), new Force(defenders), round);
     final boolean attackerWithdrew = retreat(scenario.attackerRetreat(), attackers, view);
     final boolean defenderWithdrew = retreat(scenario.defenderRetreat(), defenders, view);
     return attackerWithdrew || defenderWithdrew;
+  }
+
+  /**
+   * Whether the map's round limit ends the battle here (engine {@code BattleStatus#isLastRound}).
+   */
+  private static boolean isLastRound(final BattleScenario scenario, final int round) {
+    return scenario.maxRounds() > 0 && round >= scenario.maxRounds();
   }
 
   private BattleRound plan(
@@ -329,9 +336,10 @@ public class ReferenceBattleSimulator implements BattleSimulator {
 
   /**
    * AA casualties are random, not by casualty order (engine {@code
-   * AaCasualtySelector#findRandomTargets}): each hit takes a distinct plane drawn the way the
-   * engine draws them over the targets in force order. Under low luck the engine first spreads the
-   * guaranteed hits over groups of like planes ({@link #lowLuckAaTargets}).
+   * AaCasualtySelector#findRandomTargets}), unless the map lets their owner choose them. Each
+   * random hit takes a distinct plane drawn the way the engine draws them over the targets in force
+   * order. Under low luck the engine first spreads the guaranteed hits over groups of like planes
+   * ({@link #lowLuckAaTargets}).
    */
   private void applyAaHits(
       final int hits,
@@ -343,6 +351,19 @@ public class ReferenceBattleSimulator implements BattleSimulator {
       final ProfileStats stats,
       final RandomSource rng) {
     if (hits <= 0) {
+      return;
+    }
+    if (scenario.rules().chooseAaCasualties()) {
+      applyHits(
+          hits,
+          step.offense(),
+          step.group().target(),
+          step.group().firingMode(),
+          scenario,
+          attackers,
+          defenders,
+          round,
+          stats);
       return;
     }
     final Map<Key, Integer> targetForce = step.offense() ? defenders : attackers;
@@ -357,7 +378,7 @@ public class ReferenceBattleSimulator implements BattleSimulator {
           }
         });
     final List<CombatProfile> hit =
-        scenario.lowLuck()
+        isLowLuck(scenario, Phase.AA)
             ? lowLuckAaTargets(planes, hits, step, scenario.diceSides(), rng)
             : randomTargets(planes, hits, rng);
     for (final CombatProfile plane : hit) {
@@ -499,8 +520,16 @@ public class ReferenceBattleSimulator implements BattleSimulator {
     }
     final FireContext ctx =
         new FireContext(
-            round, step.phase(), step.offense(), scenario.lowLuck(), scenario.diceSides());
+            round,
+            step.phase(),
+            step.offense(),
+            isLowLuck(scenario, step.phase()),
+            scenario.diceSides());
     return roller.roll(firing, ctx, rng);
+  }
+
+  private static boolean isLowLuck(final BattleScenario scenario, final Phase phase) {
+    return scenario.lowLuck() || (phase == Phase.AA && scenario.rules().lowLuckAaOnly());
   }
 
   /**
@@ -742,11 +771,16 @@ public class ReferenceBattleSimulator implements BattleSimulator {
     working.keySet().removeIf(key -> key.profile().flags().contains(CombatFlag.NON_COMBATANT));
   }
 
-  /** Withdraws a side at round end per its policy; returns whether anything withdrew. */
+  /**
+   * Withdraws a side at round end per its policy; returns whether anything withdrew. Nobody
+   * retreats from a battle that is already decided: the engine checks for a winner before it asks.
+   */
   private static boolean retreat(
       final RetreatPolicy policy, final Map<Key, Integer> side, final BattleView view) {
     final Map<CombatProfile, Integer> cohort = activeProfileCounts(side);
-    if (cohort.isEmpty()) {
+    if (cohort.isEmpty()
+        || activeCount(view.attackers().counts()) == 0
+        || activeCount(view.defenders().counts()) == 0) {
       return false;
     }
     final Map<CombatProfile, Integer> withdrawn =

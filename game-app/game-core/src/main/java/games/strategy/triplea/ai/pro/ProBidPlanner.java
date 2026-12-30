@@ -1,5 +1,6 @@
 package games.strategy.triplea.ai.pro;
 
+import com.google.common.annotations.VisibleForTesting;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.GameSequence;
@@ -18,6 +19,7 @@ import games.strategy.triplea.ai.pro.util.ProOddsCalculator;
 import games.strategy.triplea.ai.pro.util.ProUtils;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.remote.IMoveDelegate;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -29,6 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
@@ -46,7 +49,8 @@ import javax.annotation.Nullable;
  * percentage). The best few are then checked by simulation: an attack bundle scores the mean gain
  * over three combat moves with it on the board (nothing when the move leaves it out), a defence
  * bundle the drop in the earlier enemies' simulated gains against this player. The best checked
- * bundle is taken and the search repeats; leftover PUs go to the stock bid logic.
+ * bundle is taken and the search repeats; leftover PUs go to the stock bid logic, as do the PUs not
+ * yet spent when {@link #TIME_LIMIT} runs out.
  */
 final class ProBidPlanner {
 
@@ -62,21 +66,39 @@ final class ProBidPlanner {
   private static final int ENEMY_RUNS = 2;
   private static final int ATTACK_RUNS = 3;
 
+  /**
+   * No simulation starts after this long. One can take over 10 seconds, and a bid of cheap units
+   * can ask for dozens.
+   */
+  static final Duration TIME_LIMIT = Duration.ofSeconds(30);
+
   private final AbstractProAi ai;
   private final ProData proData;
   private final ProOddsCalculator calc;
   private final ProCombatMoveAi combatMoveAi;
+  private final LongSupplier nanoTime;
   private final Map<String, Double> scoreCache = new HashMap<>();
+  private long startNanos;
 
   ProBidPlanner(
       final AbstractProAi ai,
       final ProData proData,
       final ProOddsCalculator calc,
       final ProCombatMoveAi combatMoveAi) {
+    this(ai, proData, calc, combatMoveAi, System::nanoTime);
+  }
+
+  ProBidPlanner(
+      final AbstractProAi ai,
+      final ProData proData,
+      final ProOddsCalculator calc,
+      final ProCombatMoveAi combatMoveAi,
+      final LongSupplier nanoTime) {
     this.ai = ai;
     this.proData = proData;
     this.calc = calc;
     this.combatMoveAi = combatMoveAi;
+    this.nanoTime = nanoTime;
   }
 
   private record Target(
@@ -92,15 +114,14 @@ final class ProBidPlanner {
 
   /**
    * A simulated combat move: attacking unit ids and {@code win% * value + swing} per attacked
-   * territory, and the ids given to the bid units placed for it.
+   * territory, and the ids given to the bid units placed for it, in placement order.
    */
-  private record SimResult(
-      Map<Territory, Set<UUID>> attackers,
-      Map<Territory, Double> scores,
-      Map<Placement, UUID> ids) {}
+  record SimResult(
+      Map<Territory, Set<UUID>> attackers, Map<Territory, Double> scores, List<UUID> ids) {}
 
   /** Returns the bid units to place; empty when nothing beats the stock bid logic. */
   List<Placement> plan(final GameData data, final GamePlayer player, final int pus) {
+    startNanos = nanoTime.getAsLong();
     final GameStep combatStep = findFirstCombatMoveStep(data, player);
     if (combatStep == null) {
       return List.of();
@@ -121,6 +142,9 @@ final class ProBidPlanner {
     double enemyNow = 0;
     for (int run = 0; run < ENEMY_RUNS; run++) {
       for (final GameStep step : enemySteps) {
+        if (isOutOfTime()) {
+          return List.of();
+        }
         final SimResult enemy = simulate(data, player, step, List.of());
         proData.initialize(ai);
         if (enemy == null) {
@@ -246,7 +270,7 @@ final class ProBidPlanner {
     final List<Placement> placements = new ArrayList<>();
     SimResult current = baseline;
     int remaining = pus;
-    while (true) {
+    while (!isOutOfTime()) {
       final List<Bundle> ranked = new ArrayList<>();
       for (final Target target : targets) {
         final List<ProPurchaseOption> already = chosen.getOrDefault(target, List.of());
@@ -271,7 +295,8 @@ final class ProBidPlanner {
       int attackTries = 0;
       int defendTries = 0;
       for (final Bundle candidate : ranked) {
-        if (best != null && candidate.gain() / candidate.cost() <= best.gain() / best.cost()) {
+        if (isOutOfTime()
+            || (best != null && candidate.gain() / candidate.cost() <= best.gain() / best.cost())) {
           break;
         }
         if (candidate.target().attack()) {
@@ -282,13 +307,17 @@ final class ProBidPlanner {
           continue;
         }
         final List<Placement> trial = new ArrayList<>(placements);
-        final List<Placement> added = toPlacements(candidate.target(), candidate.options());
-        trial.addAll(added);
+        trial.addAll(toPlacements(candidate.target(), candidate.options()));
         if (!candidate.target().attack()) {
           // Replay the earlier enemies' combat moves with the bundle in place
           double enemyWith = 0;
           for (int run = 0; run < ENEMY_RUNS; run++) {
             for (final GameStep step : enemySteps) {
+              if (isOutOfTime()) {
+                // Too few replays to trust the bundle, so don't take it
+                enemyWith = Double.POSITIVE_INFINITY;
+                break;
+              }
               final SimResult enemy = simulate(data, player, step, trial);
               proData.initialize(ai);
               enemyWith += enemy == null ? 0 : enemyScore(enemy, player) / ENEMY_RUNS;
@@ -304,18 +333,19 @@ final class ProBidPlanner {
           continue;
         }
         // The combat move is not deterministic (battle calculator): the gain is the mean over a
-        // few simulations, counting nothing when the combat move leaves the bundle out
+        // few simulations, counting nothing when the combat move leaves the bundle out or time runs
+        // out first
         final Territory t = candidate.target().territory();
         SimResult sim = null;
         double gainSum = 0;
-        for (int run = 0; run < ATTACK_RUNS; run++) {
+        for (int run = 0; run < ATTACK_RUNS && !isOutOfTime(); run++) {
           final SimResult one = simulate(data, player, combatStep, trial);
           proData.initialize(ai);
           if (one == null) {
             continue;
           }
           final Set<UUID> attackers = one.attackers().getOrDefault(t, Set.of());
-          if (added.stream().anyMatch(p -> attackers.contains(one.ids().get(p)))) {
+          if (one.ids().stream().skip(placements.size()).anyMatch(attackers::contains)) {
             gainSum += one.scores().getOrDefault(t, 0.0) - current.scores().getOrDefault(t, 0.0);
             sim = one;
           }
@@ -349,7 +379,14 @@ final class ProBidPlanner {
       }
       remaining -= best.cost();
     }
+    if (isOutOfTime()) {
+      ProLogger.info("Bid: planning ran out of time with " + remaining + " PUs left");
+    }
     return placements;
+  }
+
+  private boolean isOutOfTime() {
+    return nanoTime.getAsLong() - startNanos >= TIME_LIMIT.toNanos();
   }
 
   /** For an attack, the lowest survival chance among the bundle's placement spots. */
@@ -492,7 +529,9 @@ final class ProBidPlanner {
    * Plays {@code combatStep}'s combat move on a copy of the board with the given bid units added.
    * Returns the attacked territories (of {@code data}) and the ids of the units attacking each.
    */
-  private @Nullable SimResult simulate(
+  @VisibleForTesting
+  @Nullable
+  SimResult simulate(
       final GameData data,
       final GamePlayer bidder,
       final GameStep combatStep,
@@ -504,13 +543,13 @@ final class ProBidPlanner {
     final GamePlayer playerCopy =
         copy.getPlayerList().getPlayerId(combatStep.getPlayerId().getName());
     final GamePlayer bidderCopy = copy.getPlayerList().getPlayerId(bidder.getName());
-    final Map<Placement, UUID> ids = new HashMap<>();
+    final List<UUID> ids = new ArrayList<>();
     for (final Placement p : placements) {
       final Territory t = copy.getMap().getTerritoryOrThrow(p.territory().getName());
       final List<Unit> units =
           copy.getUnitTypeList().getUnitTypeOrThrow(p.unitType().getName()).create(1, bidderCopy);
       copy.performChange(ChangeFactory.addUnits(t, units));
-      ids.put(p, units.get(0).getId());
+      ids.add(units.get(0).getId());
     }
     copy.getSequence()
         .setRoundAndStep(data.getSequence().getRound(), combatStep.getDisplayName(), playerCopy);

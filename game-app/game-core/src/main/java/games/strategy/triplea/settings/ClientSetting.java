@@ -152,12 +152,10 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
       new IntegerClientSetting("SERVER_START_GAME_SYNC_WAIT_TIME", 180);
   public static final ClientSetting<Boolean> showBattlesWhenObserving =
       new BooleanClientSetting("SHOW_BATTLES_WHEN_OBSERVING", true);
+  public static final ClientSetting<Boolean> showBattleTuv =
+      new BooleanClientSetting("SHOW_BATTLE_TUV", true);
   public static final ClientSetting<Boolean> showBetaFeatures =
       new BooleanClientSetting("SHOW_BETA_FEATURES");
-  public static final ClientSetting<Boolean> useWebsocketNetwork =
-      new BooleanClientSetting("USE_WEBSOCKET_NETWORK");
-  public static final ClientSetting<Boolean> doNotRedrawMap =
-      new BooleanClientSetting("DO_NOT_REDRAW_MAP");
   public static final ClientSetting<Boolean> showSerializeFeatures =
       new BooleanClientSetting("SHOW_SERIALIZE_FEATURES");
   public static final BooleanClientSetting showChatTimeSettings =
@@ -177,6 +175,15 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
           RelationshipColorScheme.class,
           "RELATIONSHIP_COLOR_SCHEME",
           RelationshipColorScheme.STANDARD);
+  public static final ClientSetting<Integer> customWarColor =
+      new IntegerClientSetting(
+          "CUSTOM_WAR_COLOR", RelationshipColorScheme.STANDARD.getWar().getRGB());
+  public static final ClientSetting<Integer> customAlliedColor =
+      new IntegerClientSetting(
+          "CUSTOM_ALLIED_COLOR", RelationshipColorScheme.STANDARD.getAllied().getRGB());
+  public static final ClientSetting<Integer> customNeutralColor =
+      new IntegerClientSetting(
+          "CUSTOM_NEUTRAL_COLOR", RelationshipColorScheme.STANDARD.getNeutral().getRGB());
   public static final ClientSetting<UnitsDrawer.UnitFlagDrawMode> unitFlagDrawMode =
       new EnumClientSetting<>(
           UnitsDrawer.UnitFlagDrawMode.class,

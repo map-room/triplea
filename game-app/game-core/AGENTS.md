@@ -312,7 +312,7 @@ The `startup/` package manages everything from game selection through network se
 
 - **`ILauncher`** — Single-method interface: `launch()`.
 - **`LocalLauncher`** — Single-computer game. Creates `ServerGame` with `LocalNoOpMessenger`, sets up local players, uses `PlainRandomSource`, runs game in a background thread.
-- **`ServerLauncher`** — Network host. Establishes a `GameRelayServer` on port 6000 for P2P relay, uses `CryptoRandomSource`, tracks remote client connections, optionally integrates with the in-game lobby watcher.
+- **`ServerLauncher`** — Network host. Uses `CryptoRandomSource`, tracks remote client connections, optionally integrates with the in-game lobby watcher.
 - **`LaunchAction`** — Enum of launch modes.
 - **`MapNotFoundException`** — Thrown when map files are unavailable.
 
@@ -394,7 +394,7 @@ Remote actions for host game management:
 - **`save/game/GameDataWriter`** — Writes game data to file.
 - **`message/PlayerListing`** — Serializable snapshot of player status: player-to-node mappings, enabled/disabled states, type assignments, game name, round number, alliance order.
 - **`system/HttpProxy`** — HTTP proxy configuration.
-- **`lookandfeel/`** (2 files) — `LookAndFeel`, `LookAndFeelSwingFrameListener` — UI theme management.
+- **`lookandfeel/`** — `LookAndFeel`, `LookAndFeelSwingFrameListener` — UI theme management; `RelationshipColorScheme` — war/allied/neutral colors (standard, color blind friendly, or the player's custom colors).
 
 ### Game Startup Flows
 
@@ -410,7 +410,6 @@ LocalLauncher.launch()
 **Network server:**
 ```
 ServerModel → ServerLauncher created
-  → GameRelayServer started on port 6000
   → ServerMessenger listens for clients
   → ServerGame created when all clients ready
   → IGameStepAdvancer registered for remote step control

@@ -8,16 +8,22 @@ import static games.strategy.triplea.delegate.GameDataTestUtil.russians;
 import static games.strategy.triplea.delegate.GameDataTestUtil.territory;
 import static games.strategy.triplea.delegate.GameDataTestUtil.unitType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import games.strategy.engine.data.GameData;
+import games.strategy.engine.data.MoveDescription;
 import games.strategy.engine.data.MutableProperty;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.ai.pro.data.ProBattleResult;
 import games.strategy.triplea.ai.pro.data.ProTerritory;
+import games.strategy.triplea.ai.pro.simulate.ProSimulateTurnUtils;
 import games.strategy.triplea.attachments.PlayerAttachment;
 import games.strategy.triplea.delegate.Matches;
+import games.strategy.triplea.delegate.remote.IMoveDelegate;
 import games.strategy.triplea.xml.TestMapGameData;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -341,6 +347,16 @@ class ProCombatMoveAiTest {
   }
 
   @Test
+  void bombardingShipIsNotFreeToBlockASeaZone() {
+    final Unit battleship = unitType("battleship", gameData).create(1, british(gameData)).get(0);
+    final ProTerritory landing =
+        new ProTerritory(territory("Western Europe", gameData), new ProData());
+    landing.getBombardTerritoryMap().put(battleship, territory("7 Sea Zone", gameData));
+
+    assertThat(ProCombatMoveAi.findAttackingUnits(List.of(landing))).containsExactly(battleship);
+  }
+
+  @Test
   void unloadNextToEnemySubWithoutEscortIsBlocked() {
     final GameData g40 = TestMapGameData.GLOBAL1940.getGameData();
     final Territory germany = territory("Germany", g40);
@@ -402,6 +418,77 @@ class ProCombatMoveAiTest {
 
     assertThat(ProCombatMoveAi.findLandingsBlockedByEnemySubs(british(g40), attackMap))
         .containsExactly(blocked);
+  }
+
+  @Test
+  void raidTargetStateFollowsFactoryDamage() {
+    final GameData ww2v3 = TestMapGameData.WW2V3_1941.getGameData();
+    final Territory germany = territory("Germany", ww2v3);
+    final List<Unit> factories = germany.getMatches(Matches.unitCanProduceUnitsAndCanBeDamaged());
+    final Unit factory = factories.get(0);
+
+    assertThat(ProCombatMoveAi.raidTargetState(factories, germany))
+        .isEqualTo(ProCombatMoveAi.RaidTargetState.PRODUCING);
+    factory.setUnitDamage(10);
+    assertThat(ProCombatMoveAi.raidTargetState(factories, germany))
+        .isEqualTo(ProCombatMoveAi.RaidTargetState.IDLE_FACTORY);
+    factory.setUnitDamage(20);
+    assertThat(ProCombatMoveAi.raidTargetState(factories, germany))
+        .isEqualTo(ProCombatMoveAi.RaidTargetState.MAX_DAMAGE);
+    assertThat(ProCombatMoveAi.raidTargetState(List.of(), germany))
+        .isEqualTo(ProCombatMoveAi.RaidTargetState.NO_TARGET);
+  }
+
+  /**
+   * The purchase phase plans the attacks on a copy of the game and stores them for the real turn.
+   */
+  @Test
+  void bomberPlannedToAirliftStillAirliftsOnceWhenTheStoredPlanIsReplayed() {
+    final Map<Territory, ProTerritory> simulatedPlan = new HashMap<>();
+    final GameData simulated = germanBomberFacingUndefendedEastPoland();
+    final ProData proData = new ProData();
+    proData.initializeSimulation(null, simulated, germans(simulated));
+    final Unit bomber =
+        territory("Germany", simulated).getMatches(Matches.unitIsStrategicBomber()).get(0);
+    proData.getProTerritory(simulatedPlan, territory("East Poland", simulated)).addUnit(bomber);
+    assertThat(movesMadeFor(simulatedPlan, simulated, proData)).hasSize(1);
+
+    final GameData real = germanBomberFacingUndefendedEastPoland();
+    final Map<Territory, ProTerritory> storedPlan =
+        ProSimulateTurnUtils.transferMoveMap(proData, simulatedPlan, real, germans(real));
+    proData.initializeSimulation(null, real, germans(real));
+    final List<MoveDescription> moves = movesMadeFor(storedPlan, real, proData);
+
+    assertThat(moves).hasSize(1);
+    assertThat(moves.get(0).getRoute().getEnd()).isEqualTo(territory("East Poland", real));
+    assertThat(moves.get(0).getUnits())
+        .hasSize(2)
+        .anyMatch(Matches.unitIsAirTransport())
+        .anyMatch(Matches.unitIsAirTransportable());
+  }
+
+  private static GameData germanBomberFacingUndefendedEastPoland() {
+    final GameData data = TestMapGameData.WW2V3_1941.getGameData();
+    germans(data).getTechAttachment().setParatroopers("true");
+    final Territory eastPoland = territory("East Poland", data);
+    removeFrom(eastPoland, eastPoland.getUnits());
+    return data;
+  }
+
+  private static List<MoveDescription> movesMadeFor(
+      final Map<Territory, ProTerritory> plan, final GameData data, final ProData proData) {
+    final AbstractProAi ai = mock(AbstractProAi.class);
+    when(ai.getProData()).thenReturn(proData);
+    final List<MoveDescription> moves = new ArrayList<>();
+    final IMoveDelegate moveDelegate = mock(IMoveDelegate.class);
+    when(moveDelegate.performMove(any()))
+        .thenAnswer(
+            invocation -> {
+              moves.add(invocation.getArgument(0));
+              return Optional.empty();
+            });
+    new ProCombatMoveAi(ai).doMove(plan, moveDelegate, data, germans(data));
+    return moves;
   }
 
   private static Territory seaZoneNextTo(final Territory land, final GameData data) {

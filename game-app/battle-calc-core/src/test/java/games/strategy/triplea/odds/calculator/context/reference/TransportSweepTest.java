@@ -155,6 +155,7 @@ class TransportSweepTest {
             false,
             6,
             false,
+            -1,
             new ReferenceRetreatPolicy(-1, -1, false),
             new ReferenceRetreatPolicy(-1, -1, false),
             new OolCasualtyOrder(List.of()),
@@ -163,7 +164,7 @@ class TransportSweepTest {
   }
 
   private static RulesProfile restricted() {
-    return new RulesProfile(false, false, true, false, false, false, false);
+    return new RulesProfile(false, false, true, false, false, false, false, false, false);
   }
 
   private static int total(final Force force) {

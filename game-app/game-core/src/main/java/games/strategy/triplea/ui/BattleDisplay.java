@@ -22,6 +22,7 @@ import games.strategy.triplea.delegate.data.CasualtyDetails;
 import games.strategy.triplea.delegate.data.CasualtyList;
 import games.strategy.triplea.settings.ClientSetting;
 import games.strategy.triplea.ui.panels.map.MapPanel;
+import games.strategy.triplea.util.TuvCostsCalculator;
 import games.strategy.triplea.util.UnitCategory;
 import games.strategy.triplea.util.UnitOwner;
 import games.strategy.triplea.util.UnitSeparator;
@@ -112,6 +113,12 @@ public class BattleDisplay extends JPanel {
   private final Action nullAction = SwingAction.of(" ", e -> {});
   @Getter private final String description;
 
+  private final BattleTuvTracker tuvTracker;
+  private final JLabel attackerTuvLabel = new JLabel();
+  private final JLabel defenderTuvLabel = new JLabel();
+  private final JLabel tuvSwingLabel = new JLabel(" ", SwingConstants.CENTER);
+  private final boolean showTuv = ClientSetting.showBattleTuv.getValueOrThrow();
+
   BattleDisplay(
       final GameData data,
       final Territory territory,
@@ -165,6 +172,13 @@ public class BattleDisplay extends JPanel {
     attackerModel.setEnemyBattleModel(defenderModel);
     defenderModel.refresh();
     attackerModel.refresh();
+    try (GameData.Unlocker ignored = gameData.acquireReadLock()) {
+      final TuvCostsCalculator tuvCostsCalculator = new TuvCostsCalculator();
+      tuvTracker =
+          new BattleTuvTracker(
+              tuvCostsCalculator.getCostsForTuv(attacker),
+              tuvCostsCalculator.getCostsForTuv(defender));
+    }
     casualties = new CasualtyNotificationPanel(uiContext);
     if (!killedUnits.isEmpty()
         || !attackingWaitingToDie.isEmpty()
@@ -250,7 +264,39 @@ public class BattleDisplay extends JPanel {
       }
       casualtyPanel.add(panel);
     }
+    final BattleState.Side side =
+        gamePlayer.equals(defender) ? BattleState.Side.DEFENSE : BattleState.Side.OFFENSE;
+    tuvTracker.addLosses(side, killedUnits);
+    tuvTracker.addLosses(side, dependentUnitsReturned);
     return dependentUnitsReturned;
+  }
+
+  private void updateTuvLabels() {
+    final BattleTuvTracker.Summary tuv =
+        tuvTracker.summarize(attackerModel.getUnits(), defenderModel.getUnits());
+    attackerTuvLabel.setText(tuvText(tuv.attackerRemaining(), tuv.attackerLost()));
+    defenderTuvLabel.setText(tuvText(tuv.defenderRemaining(), tuv.defenderLost()));
+    final String arrow = tuv.attackerSwing() == 0 ? "" : "▲ ";
+    tuvSwingLabel.setText(
+        "<html><center>TUV swing<br><b><font size='+1'>"
+            + arrow
+            + swingText(tuv)
+            + "</font></b></center>");
+  }
+
+  private String swingText(final BattleTuvTracker.Summary tuv) {
+    final int swing = tuv.attackerSwing();
+    if (swing == 0) {
+      return "even";
+    }
+    return (swing > 0 ? attacker.getName() : defender.getName()) + " +" + Math.abs(swing);
+  }
+
+  private static String tuvText(final int remaining, final int lost) {
+    return "<html>TUV <b>"
+        + remaining
+        + "</b>"
+        + (lost > 0 ? " &nbsp;<b>▼ lost " + lost + "</b>" : "");
   }
 
   void casualtyNotification(
@@ -273,6 +319,7 @@ public class BattleDisplay extends JPanel {
       attackerModel.removeCasualties(killed);
     }
     casualties.setVisible(true);
+    updateTuvLabels();
   }
 
   void deadUnitNotification(
@@ -287,6 +334,7 @@ public class BattleDisplay extends JPanel {
       attackerModel.removeCasualties(killed);
     }
     casualties.setVisible(true);
+    updateTuvLabels();
   }
 
   void changedUnitsNotification(
@@ -308,6 +356,7 @@ public class BattleDisplay extends JPanel {
         attackerModel.addUnits(addedUnits);
       }
     }
+    updateTuvLabels();
   }
 
   void waitForConfirmation(final String message) {
@@ -333,15 +382,25 @@ public class BattleDisplay extends JPanel {
 
   void endBattle(final String message, final Window enclosingFrame) {
     steps.walkToLastStep();
-    final Action close =
-        SwingAction.of(
-            message + " : (Press Space to Close)", e -> enclosingFrame.setVisible(false));
-    SwingUtilities.invokeLater(() -> actionButton.setAction(close));
+    SwingUtilities.invokeLater(
+        () -> {
+          final String swing =
+              showTuv
+                  ? " : TUV swing "
+                      + swingText(
+                          tuvTracker.summarize(attackerModel.getUnits(), defenderModel.getUnits()))
+                  : "";
+          actionButton.setAction(
+              SwingAction.of(
+                  message + swing + " : (Press Space to Close)",
+                  e -> enclosingFrame.setVisible(false)));
+        });
   }
 
   void notifyRetreat(final Collection<Unit> retreating) {
     defenderModel.notifyRetreat(retreating);
     attackerModel.notifyRetreat(retreating);
+    updateTuvLabels();
   }
 
   Optional<Territory> getRetreat(
@@ -413,17 +472,16 @@ public class BattleDisplay extends JPanel {
 
   private RetreatResult showRetreatDialog(
       final String message, final Collection<Territory> possible) {
+    final Optional<Territory> onlyDestination = getOnlyRetreatDestination(possible, battleLocation);
     final String yes =
-        possible.size() == 1
-            ? "Retreat to " + CollectionUtils.getAny(possible).getName()
-            : "Retreat";
+        onlyDestination.map(territory -> "Retreat to " + territory.getName()).orElse("Retreat");
     final String no = "Remain";
     final String cancel = "Ask Me Later";
     final String[] options = {yes, no, cancel};
     final int choice =
         JOptionPane.showOptionDialog(
             BattleDisplay.this,
-            message,
+            onlyDestination.isPresent() ? newRetreatDestinationView(message, possible) : message,
             "Retreat?",
             JOptionPane.YES_NO_CANCEL_OPTION,
             JOptionPane.PLAIN_MESSAGE,
@@ -445,6 +503,27 @@ public class BattleDisplay extends JPanel {
     }
 
     return showRetreatOptions(message, possible);
+  }
+
+  /**
+   * Returns the territory that retreating units leave for, if there is exactly one. Empty when the
+   * only option is the battle site: air units and units that remain in place "retreat" there, and
+   * naming it would read as retreating into the territory under attack.
+   */
+  @VisibleForTesting
+  static Optional<Territory> getOnlyRetreatDestination(
+      final Collection<Territory> possible, final Territory battleSite) {
+    return possible.size() == 1
+        ? possible.stream().filter(territory -> !territory.equals(battleSite)).findAny()
+        : Optional.empty();
+  }
+
+  private SelectTerritoryComponent newRetreatDestinationView(
+      final String message, final Collection<Territory> possible) {
+    final SelectTerritoryComponent view =
+        new SelectTerritoryComponent(battleLocation, possible, mapPanel);
+    view.setLabelText(message);
+    return view;
   }
 
   private RetreatResult showRetreatOptions(
@@ -535,6 +614,7 @@ public class BattleDisplay extends JPanel {
     final JPanel attackerUnits = new JPanel();
     attackerUnits.setLayout(new BoxLayout(attackerUnits, BoxLayout.Y_AXIS));
     attackerUnits.add(getPlayerComponent(attacker));
+    attackerUnits.add(attackerTuvLabel);
     attackerUnits.add(Box.createGlue());
     final JTable attackerTable = new BattleTable(attackerModel, unitIconHeight);
     attackerUnits.add(attackerTable);
@@ -542,6 +622,7 @@ public class BattleDisplay extends JPanel {
     final JPanel defenderUnits = new JPanel();
     defenderUnits.setLayout(new BoxLayout(defenderUnits, BoxLayout.Y_AXIS));
     defenderUnits.add(getPlayerComponent(defender));
+    defenderUnits.add(defenderTuvLabel);
     defenderUnits.add(Box.createGlue());
     final JTable defenderTable = new BattleTable(defenderModel, unitIconHeight);
     defenderUnits.add(defenderTable);
@@ -549,7 +630,14 @@ public class BattleDisplay extends JPanel {
     final JPanel north = new JPanel();
     north.setLayout(new BoxLayout(north, BoxLayout.X_AXIS));
     north.add(attackerUnits);
-    north.add(getTerritoryComponent());
+    final JPanel territoryAndSwing = new JPanel();
+    territoryAndSwing.setLayout(new BoxLayout(territoryAndSwing, BoxLayout.Y_AXIS));
+    final JComponent territoryComponent = getTerritoryComponent();
+    territoryComponent.setAlignmentX(Component.CENTER_ALIGNMENT);
+    tuvSwingLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+    territoryAndSwing.add(territoryComponent);
+    territoryAndSwing.add(tuvSwingLabel);
+    north.add(territoryAndSwing);
     north.add(defenderUnits);
     messagePanel.setLayout(new BorderLayout());
     messagePanel.add(messageLabel, BorderLayout.CENTER);
@@ -637,6 +725,19 @@ public class BattleDisplay extends JPanel {
     actionButton.setEnabled(false);
     setDefaultWidths(defenderTable);
     setDefaultWidths(attackerTable);
+    attackerTuvLabel.setBorder(new EmptyBorder(0, 5, 5, 5));
+    defenderTuvLabel.setBorder(new EmptyBorder(0, 5, 5, 5));
+    tuvSwingLabel.setBorder(new EmptyBorder(4, 2, 2, 2));
+    final String tuvTooltip =
+        "Total unit value (unit cost in PUs) still fighting, and lost so far in this battle";
+    attackerTuvLabel.setToolTipText(tuvTooltip);
+    defenderTuvLabel.setToolTipText(tuvTooltip);
+    tuvSwingLabel.setToolTipText(
+        "TUV swing so far: the TUV the other side has lost minus the TUV this side has lost");
+    updateTuvLabels();
+    attackerTuvLabel.setVisible(showTuv);
+    defenderTuvLabel.setVisible(showTuv);
+    tuvSwingLabel.setVisible(showTuv);
 
     // press space to continue
     SwingKeyBinding.addKeyBinding(

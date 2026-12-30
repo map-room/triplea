@@ -1,12 +1,16 @@
 package games.strategy.triplea.odds.calculator;
 
+import static games.strategy.triplea.delegate.GameDataTestUtil.aaGun;
 import static games.strategy.triplea.delegate.GameDataTestUtil.americanCruiser;
 import static games.strategy.triplea.delegate.GameDataTestUtil.americans;
 import static games.strategy.triplea.delegate.GameDataTestUtil.battleship;
 import static games.strategy.triplea.delegate.GameDataTestUtil.destroyer;
+import static games.strategy.triplea.delegate.GameDataTestUtil.fighter;
 import static games.strategy.triplea.delegate.GameDataTestUtil.germanBattleship;
 import static games.strategy.triplea.delegate.GameDataTestUtil.germans;
 import static games.strategy.triplea.delegate.GameDataTestUtil.germany;
+import static games.strategy.triplea.delegate.GameDataTestUtil.infantry;
+import static games.strategy.triplea.delegate.GameDataTestUtil.russians;
 import static games.strategy.triplea.delegate.GameDataTestUtil.submarine;
 import static games.strategy.triplea.delegate.GameDataTestUtil.territory;
 import static games.strategy.triplea.delegate.GameDataTestUtil.transport;
@@ -69,6 +73,26 @@ class BoundedContextSeamDifferentialTest extends AbstractClientSettingTestCase {
   }
 
   /**
+   * The attacker wins in the very round it was going to retreat in, so it stays and captures the AA
+   * gun rather than leaving it to the defender.
+   */
+  @Test
+  void seamCapturesInfrastructureWhenTheBattleIsWonInTheRetreatRound() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertSeamSurvivorsMatchEngine(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantry(gameData).create(3, russians(gameData)),
+        defending,
+        1);
+  }
+
+  /**
    * A type-transformed survivor must reach the caller. In TWW a {@code germanBattleship} that takes
    * a single hit transforms via {@code whenHitPointsDamagedChangesInto} into a {@code
    * germanBattleship-damaged} bucket; no original carries that type, so the mapper must fall back
@@ -94,6 +118,56 @@ class BoundedContextSeamDifferentialTest extends AbstractClientSettingTestCase {
         .isEqualTo(Map.of("germanBattleship-damaged", 1));
     assertThat(seam.getAverageDefendingUnitsRemaining()).containsExactlyElementsOf(defending);
     assertThat(seam.getAverageAttackingUnitsRemaining()).isEmpty();
+  }
+
+  /**
+   * The order-of-losses panel's own example, "all except 1 infantry casualty, then all fighters,
+   * then the last infantry": the infantry held back must outlive the fighter.
+   */
+  @Test
+  void seamHonorsOrderOfLossesQuantitiesLikeTheEngine() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    final Territory germany = territory("Germany", gameData);
+    final Collection<Unit> attacking = infantry(gameData).create(3, russians(gameData));
+    attacking.addAll(fighter(gameData).create(1, russians(gameData)));
+    final Collection<Unit> defending = infantry(gameData).create(3, germans(gameData));
+    final String orderOfLosses = "*^infantry;*^fighter;1^infantry";
+    final BattleCalculator oracle = new BattleCalculator(gameData);
+    oracle.setRandomSource(ScriptedRandomSource.alwaysHits());
+    oracle.setAttackerOrderOfLosses(orderOfLosses);
+    final BoundedContextBattleCalculator seam = new BoundedContextBattleCalculator();
+    seam.setRandomSource(ScriptedRandomSource.alwaysHits());
+    seam.setAttackerOrderOfLosses(orderOfLosses);
+    seam.setGameData(gameData).join();
+
+    final Collection<Unit> oracleRemaining =
+        oracle
+            .calculate(
+                russians(gameData),
+                germans(gameData),
+                germany,
+                attacking,
+                defending,
+                List.of(),
+                List.of(),
+                false,
+                1)
+            .getAverageAttackingUnitsRemaining();
+    final Collection<Unit> seamRemaining =
+        seam.calculate(
+                russians(gameData),
+                germans(gameData),
+                germany,
+                attacking,
+                defending,
+                List.of(),
+                List.of(),
+                false,
+                1)
+            .getAverageAttackingUnitsRemaining();
+
+    assertThat(countByType(oracleRemaining)).isEqualTo(Map.of("infantry", 1));
+    assertThat(countByType(seamRemaining)).isEqualTo(countByType(oracleRemaining));
   }
 
   /**

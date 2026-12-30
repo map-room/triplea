@@ -406,24 +406,16 @@ class ProPurchaseAi {
     if (deficit <= 0) {
       return;
     }
-    final Optional<ProPurchaseOption> best = findCheapestDefence(capital, purchaseOptions);
+    final Optional<ProPurchaseOption> best =
+        findCheapestDefence(ppt, purchaseTerritories, purchaseOptions);
     if (best.isEmpty()) {
       return;
     }
     final double strength =
         (2.0 * best.get().getHitPoints() + best.get().getDefense()) * best.get().getQuantity();
-    final int affordable =
-        Math.min(
-            ppt.getRemainingUnitProduction() / best.get().getQuantity(),
-            resourceTracker.getRemainingPUs(data) / best.get().getCost());
-    if (deficit > strength * affordable) {
-      buyFightersToEscapeLostCapital(place, ppt, purchaseOptions, capital);
-      return;
-    }
     int bought = 0;
     while (deficit > 0
-        && resourceTracker.hasEnough(best.get())
-        && ppt.getRemainingUnitProduction() >= best.get().getQuantity()) {
+        && best.equals(findCheapestDefence(ppt, purchaseTerritories, purchaseOptions))) {
       resourceTracker.purchase(best.get());
       addUnitsToPlace(place, best.get().createTempUnits());
       bought += best.get().getQuantity();
@@ -438,13 +430,33 @@ class ProPurchaseAi {
             bought,
             best.get().getUnitType().getName(),
             capital.getName()));
+    if (deficit > 0) {
+      // That unit can't be bought any more, eg: it reached its build limit; try the next best
+      purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
+    }
   }
 
+  /** The land unit with the most defence for its cost that can still be bought and placed there. */
   private Optional<ProPurchaseOption> findCheapestDefence(
-      final Territory t, final ProPurchaseOptionMap purchaseOptions) {
-    return ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
-            proData, player, purchaseOptions.getLandOptions(), t, isBid)
-        .stream()
+      final ProPurchaseTerritory ppt,
+      final Map<Territory, ProPurchaseTerritory> purchaseTerritories,
+      final ProPurchaseOptionMap purchaseOptions) {
+    final Territory t = ppt.getTerritory();
+    final List<ProPurchaseOption> options =
+        ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
+            proData, player, purchaseOptions.getLandOptions(), t, isBid);
+    ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
+        proData,
+        player,
+        startOfTurnData,
+        options,
+        resourceTracker,
+        ppt.getRemainingUnitProduction(),
+        List.of(),
+        purchaseTerritories,
+        0,
+        t);
+    return options.stream()
         .filter(o -> o.getCost() > 0 && o.getDefense() > 0)
         .max(
             Comparator.comparingDouble(
@@ -478,11 +490,13 @@ class ProPurchaseAi {
     for (final ProPlaceTerritory place : places) {
       final Territory t = place.getTerritory();
       final ProPurchaseTerritory ppt = purchaseTerritories.get(t);
-      final Optional<ProPurchaseOption> best = findCheapestDefence(t, purchaseOptions);
-      int bought = 0;
-      while (best.isPresent()
-          && resourceTracker.hasEnough(best.get(), t)
-          && ppt.getRemainingUnitProduction() >= best.get().getQuantity()) {
+      final List<Unit> bought = new ArrayList<>();
+      while (true) {
+        final Optional<ProPurchaseOption> best =
+            findCheapestDefence(ppt, purchaseTerritories, purchaseOptions);
+        if (best.isEmpty()) {
+          break;
+        }
         final List<Unit> defenders = new ArrayList<>(place.getDefendingUnits());
         defenders.addAll(place.getPlaceUnits());
         if (!ProCaptureChainUtils.needsDefence(
@@ -492,49 +506,18 @@ class ProPurchaseAi {
                 proData, calc, territoryManager.getEnemyAttackOptions(), t, defenders))) {
           break;
         }
+        final List<Unit> units = best.get().createTempUnits();
         resourceTracker.purchase(best.get(), t);
-        addUnitsToPlace(place, best.get().createTempUnits());
-        bought += best.get().getQuantity();
+        addUnitsToPlace(place, units);
+        bought.addAll(units);
       }
-      if (bought > 0) {
+      if (!bought.isEmpty()) {
         ProLogger.info(
             String.format(
-                "%s: bought %d %s to defend %s against combined attacks",
-                player.getName(), bought, best.get().getUnitType().getName(), t.getName()));
+                "%s: bought %s to defend %s against combined attacks",
+                player.getName(), ProUtils.summarizeUnits(bought), t.getName()));
       }
     }
-  }
-
-  /**
-   * When no defensive buy can hold the capital, spends on fighters up to the production limit:
-   * unlike ground units they can leave before the fall and keep their value.
-   */
-  private void buyFightersToEscapeLostCapital(
-      final ProPlaceTerritory place,
-      final ProPurchaseTerritory ppt,
-      final ProPurchaseOptionMap purchaseOptions,
-      final Territory capital) {
-    final Optional<ProPurchaseOption> fighter =
-        ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
-                proData,
-                player,
-                withoutBomberLikeAir(purchaseOptions.getAirOptions()),
-                capital,
-                isBid)
-            .stream()
-            .filter(o -> o.getCost() > 0)
-            .max(Comparator.comparingDouble(o -> o.getDefenseEfficiency() * o.getMovement()));
-    int bought = 0;
-    while (fighter.isPresent()
-        && resourceTracker.hasEnough(fighter.get(), place.getTerritory())
-        && ppt.getRemainingUnitProduction() >= fighter.get().getQuantity()) {
-      resourceTracker.purchase(fighter.get(), place.getTerritory());
-      addUnitsToPlace(place, fighter.get().createTempUnits());
-      bought += fighter.get().getQuantity();
-    }
-    ProLogger.info(
-        String.format(
-            "%s cannot hold %s: bought %d fighters to escape", player.getName(), capital, bought));
   }
 
   private static void reserveSlots(
@@ -603,8 +586,7 @@ class ProPurchaseAi {
     territoryManager.populateEnemyAttackOptions(List.of(), placeTerritories);
     findDefendersInPlaceTerritories(purchaseTerritories);
 
-    // A cooked capital buys first, so other defenders can't spend the PUs its defence or its
-    // escaping fighters need.
+    // A cooked capital buys first, so other defenders can't spend the PUs its defence needs.
     if (proData.isBeta()) {
       purchaseCapitalDefenceIfCooked(purchaseTerritories, purchaseOptions);
     }
@@ -941,7 +923,7 @@ class ProPurchaseAi {
                 proData,
                 t,
                 enemyAttackingUnits,
-                placeTerritory.getDefendingUnits(),
+                defendersIncludingBought(placeTerritory),
                 enemyAttackOptions.getMax(t).getMaxBombardUnits());
         placeTerritory.setMinBattleResult(result);
         double holdValue = 0;
@@ -1019,6 +1001,18 @@ class ProPurchaseAi {
           placeTerritory.toString() + " defenseValue=" + placeTerritory.getDefenseValue());
     }
     return sortedTerritories;
+  }
+
+  /**
+   * The units on the board plus those already bought for it this turn. A bid counts the board only:
+   * stock Hard buys in several passes there, and counting them would change where its bid goes.
+   */
+  private List<Unit> defendersIncludingBought(final ProPlaceTerritory placeTerritory) {
+    final List<Unit> defenders = new ArrayList<>(placeTerritory.getDefendingUnits());
+    if (!isBid) {
+      defenders.addAll(placeTerritory.getPlaceUnits());
+    }
+    return defenders;
   }
 
   private void purchaseDefenders(
@@ -1192,7 +1186,7 @@ class ProPurchaseAi {
           final Set<Unit> enemyAttackingUnits =
               new HashSet<>(enemyAttackOptions.getMax(t).getMaxUnits());
           enemyAttackingUnits.addAll(enemyAttackOptions.getMax(t).getMaxAmphibUnits());
-          final List<Unit> defenders = new ArrayList<>(placeTerritory.getDefendingUnits());
+          final List<Unit> defenders = defendersIncludingBought(placeTerritory);
           defenders.addAll(unitsToPlace);
           finalResult =
               calc.calculateBattleResults(
@@ -1997,8 +1991,12 @@ class ProPurchaseAi {
                 defendingUnits,
                 maxEnemyAttackTerritory.getMaxBombardUnits());
         final List<Unit> unitsToPlace = new ArrayList<>();
+        // No warships are no match, even if only planes threaten the zone: it still needs a fleet
         final boolean warshipsMatch =
-            proData.isBeta() && warshipsMatchEnemyWarships(defendingUnits, attackers);
+            proData.isBeta()
+                && defendingUnits.stream()
+                    .anyMatch(Matches.unitIsSea().and(Matches.unitIsNotSeaTransport()))
+                && warshipsMatchEnemyWarships(defendingUnits, attackers);
         boolean skippedWarships = false;
         for (final ProPurchaseTerritory purchaseTerritory : selectedPurchaseTerritories) {
           // Check remaining production

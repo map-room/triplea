@@ -11,6 +11,7 @@ import games.strategy.triplea.ai.AiRandom;
 import games.strategy.triplea.ai.pro.data.ProPurchaseOption;
 import games.strategy.triplea.ai.pro.data.ProPurchaseOptionMap;
 import games.strategy.triplea.ai.pro.data.ProTerritory;
+import games.strategy.triplea.ai.pro.util.ProNationalObjectiveUtils;
 import games.strategy.triplea.attachments.TerritoryAttachment;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.util.TuvCostsCalculator;
@@ -46,6 +47,8 @@ public final class ProData {
   // future, we could add logic about moving such units to factory territories from elsewhere.
   private final Set<Unit> unitsToBeConsumed = new HashSet<>();
   private double minCostPerHitPoint = Double.MAX_VALUE;
+  private final ProNationalObjectiveUtils.Cache objectiveCache =
+      new ProNationalObjectiveUtils.Cache();
 
   /**
    * Seeded RNG for deterministic AI decisions. Seeded via {@link #setSeed(long)}; until then it
@@ -106,6 +109,7 @@ public final class ProData {
     this.data = data;
     this.player = player;
     this.isSimulation = isSimulation;
+    objectiveCache.clear();
 
     if (!Properties.getLowLuck(data.getProperties())) {
       winPercentage = 90;

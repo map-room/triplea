@@ -5,16 +5,13 @@ import static games.strategy.triplea.settings.SelectionComponentFactory.diceRoll
 import static games.strategy.triplea.settings.SelectionComponentFactory.folderPath;
 import static games.strategy.triplea.settings.SelectionComponentFactory.intValueRange;
 import static games.strategy.triplea.settings.SelectionComponentFactory.proxySettings;
+import static games.strategy.triplea.settings.SelectionComponentFactory.relationshipColors;
 import static games.strategy.triplea.settings.SelectionComponentFactory.selectionBox;
 
 import games.strategy.engine.framework.lookandfeel.LookAndFeel;
-import games.strategy.engine.framework.lookandfeel.RelationshipColorScheme;
 import games.strategy.triplea.UrlConstants;
 import games.strategy.triplea.settings.lobby.LobbySelectionViewFactory;
 import java.util.Collection;
-import java.util.List;
-import java.util.Optional;
-import java.util.function.Function;
 import javax.swing.JComponent;
 import javax.swing.UIManager;
 import lombok.AllArgsConstructor;
@@ -111,6 +108,16 @@ enum ClientSettingSwingUiBinding implements GameSettingUiBinding<JComponent> {
     }
   },
 
+  SHOW_BATTLE_TUV_BINDING(
+      "Show TUV in battles",
+      SettingType.COMBAT,
+      "Whether the battle window shows the TUV each side has left and lost, and the TUV swing") {
+    @Override
+    public SelectionComponent<JComponent> newSelectionComponent() {
+      return booleanRadioButtons(ClientSetting.showBattleTuv);
+    }
+  },
+
   DICE_ROLLER_URI("Dice Server URI", SettingType.TESTING, "Dice server for PBEM & PBF games") {
     @Override
     public SelectionComponent<JComponent> newSelectionComponent() {
@@ -178,16 +185,14 @@ WARNING: restart all running TripleA instances after changing this setting to av
       SettingType.LOOK_AND_FEEL,
 """
 War/allied/neutral colors in the politics panel and status bar.
-Color blind friendly uses orange/blue instead of red/green.""") {
+Color blind friendly uses orange/blue; Custom shows a button per color to pick it.""") {
     @Override
     public SelectionComponent<JComponent> newSelectionComponent() {
-      return selectionBox(
+      return relationshipColors(
           ClientSetting.relationshipColorScheme,
-          RelationshipColorScheme.class,
-          List.of(RelationshipColorScheme.values()),
-          Optional::of,
-          Function.identity(),
-          RelationshipColorScheme::getDisplayName);
+          ClientSetting.customWarColor,
+          ClientSetting.customAlliedColor,
+          ClientSetting.customNeutralColor);
     }
   },
 
@@ -300,34 +305,15 @@ All players in the same game must have it set to the same value. Restart to full
     }
   },
 
-  USE_WEBSOCKET_NETWORK(
-      "Use Websocket Network (Beta)",
-      SettingType.TESTING,
-      "Toggles whether to use in-development websocket network") {
-    @Override
-    public SelectionComponent<JComponent> newSelectionComponent() {
-      return booleanRadioButtons(ClientSetting.useWebsocketNetwork);
-    }
-  },
-
   USE_BOUNDED_CONTEXT_BATTLE_CALC(
       "Use bounded-context battle calculator (Beta)",
       SettingType.TESTING,
       "Toggles the in-development engine-free battle odds calculator. Off by default; still under "
-          + "development. Takes effect the next time the battle calculator is opened.") {
+          + "development. Takes effect the next time the battle calculator is opened, and for AI "
+          + "players from their next step.") {
     @Override
     public SelectionComponent<JComponent> newSelectionComponent() {
       return booleanRadioButtons(ClientSetting.useBoundedContextBattleCalc);
-    }
-  },
-
-  DO_NOT_REDRAW_MAP(
-      "Do Not Redraw Map",
-      SettingType.TESTING,
-      "Toggles whether to completely redraw the map when a technology is discovered. Default is fully redraw. No redraw makes the \"flash\" you see disappear when a tech is added.") {
-    @Override
-    public SelectionComponent<JComponent> newSelectionComponent() {
-      return booleanRadioButtons(ClientSetting.doNotRedrawMap);
     }
   },
 

@@ -5,9 +5,11 @@ import static games.strategy.triplea.ai.pro.util.ProUtils.summarizeUnits;
 import com.google.common.annotations.VisibleForTesting;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GamePlayer;
+import games.strategy.engine.data.MoveDescription;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.triplea.Properties;
+import games.strategy.triplea.UnitUtils;
 import games.strategy.triplea.ai.pro.data.ProBattleResult;
 import games.strategy.triplea.ai.pro.data.ProOtherMoveOptions;
 import games.strategy.triplea.ai.pro.data.ProPurchaseOption;
@@ -218,12 +220,15 @@ public class ProCombatMoveAi {
     this.player = player;
 
     // Airlifts go first: an air transport that has already moved can't carry paratroopers.
-    ProMoveUtils.doMove(
-        proData,
-        ProAirliftPlanner.planAirlifts(data, player, attackMap, proData::getUnitTerritory),
-        moveDel);
-    ProMoveUtils.doMove(
-        proData, ProMoveUtils.calculateMoveRoutes(proData, player, attackMap, true), moveDel);
+    final List<MoveDescription> airlifts =
+        ProAirliftPlanner.planAirlifts(data, player, attackMap, proData::getUnitTerritory);
+    final Set<Unit> airlifted =
+        airlifts.stream().flatMap(move -> move.getUnits().stream()).collect(Collectors.toSet());
+    ProMoveUtils.doMove(proData, airlifts, moveDel);
+    final List<MoveDescription> attackMoves =
+        ProMoveUtils.calculateMoveRoutes(proData, player, attackMap, true);
+    attackMoves.removeIf(move -> move.getUnits().stream().anyMatch(airlifted::contains));
+    ProMoveUtils.doMove(proData, attackMoves, moveDel);
     ProMoveUtils.doMove(
         proData, ProMoveUtils.calculateAmphibRoutes(proData, player, attackMap, true), moveDel);
     ProMoveUtils.doMove(
@@ -1965,13 +1970,7 @@ public class ProCombatMoveAi {
     if (enemyTransports.isEmpty()) {
       return;
     }
-    final Set<Unit> attacking = new HashSet<>();
-    for (final ProTerritory patd : attackMap.values()) {
-      attacking.addAll(patd.getUnits());
-      attacking.addAll(patd.getAmphibAttackMap().keySet());
-      patd.getAmphibAttackMap().values().forEach(attacking::addAll);
-      attacking.addAll(patd.getBombers());
-    }
+    final Set<Unit> attacking = findAttackingUnits(attackMap.values());
     final List<Territory> candidates =
         CollectionUtils.getMatches(
             data.getMap().getTerritories(),
@@ -2072,6 +2071,20 @@ public class ProCombatMoveAi {
     }
   }
 
+  /** The units {@code attacks} use, including ships that only bombard. */
+  @VisibleForTesting
+  static Set<Unit> findAttackingUnits(final Collection<ProTerritory> attacks) {
+    final Set<Unit> attacking = new HashSet<>();
+    for (final ProTerritory patd : attacks) {
+      attacking.addAll(patd.getUnits());
+      attacking.addAll(patd.getAmphibAttackMap().keySet());
+      patd.getAmphibAttackMap().values().forEach(attacking::addAll);
+      attacking.addAll(patd.getBombers());
+      attacking.addAll(patd.getBombardTerritoryMap().keySet());
+    }
+    return attacking;
+  }
+
   private Set<Territory> attackedTerritories() {
     final Set<Territory> attacked = new HashSet<>();
     for (final ProTerritory patd : territoryManager.getAttackOptions().getTerritoryMap().values()) {
@@ -2128,7 +2141,7 @@ public class ProCombatMoveAi {
     Territory raidTerritory = null;
     int maxDamage = 1;
     for (final Territory t : bomberTargetTerritories) {
-      if (t.getUnits().stream().noneMatch(bombingTargetMatch)
+      if (raidTargetState(t.getMatches(bombingTargetMatch), t) != RaidTargetState.PRODUCING
           || t.anyUnitsMatch(Matches.unitIsAaForBombingThisUnitOnly())
           || !canAirSafelyLandAfterAttack(bomber, t)) {
         continue;
@@ -2203,6 +2216,25 @@ public class ProCombatMoveAi {
         && without.getTuvSwing() >= with.getTuvSwing() - raidDamage;
   }
 
+  enum RaidTargetState {
+    NO_TARGET,
+    MAX_DAMAGE,
+    IDLE_FACTORY,
+    PRODUCING
+  }
+
+  static RaidTargetState raidTargetState(final Collection<Unit> targets, final Territory t) {
+    if (targets.isEmpty()) {
+      return RaidTargetState.NO_TARGET;
+    }
+    if (targets.stream().allMatch(u -> u.getHowMuchMoreDamageCanThisUnitTake(t) <= 0)) {
+      return RaidTargetState.MAX_DAMAGE;
+    }
+    return targets.stream().anyMatch(u -> UnitUtils.getHowMuchCanUnitProduce(u, t, true, true) > 0)
+        ? RaidTargetState.PRODUCING
+        : RaidTargetState.IDLE_FACTORY;
+  }
+
   /**
    * Determines the best bombing attack territory for a single {@code bomber}.
    *
@@ -2221,9 +2253,13 @@ public class ProCombatMoveAi {
             .and(Matches.unitIsLegalBombingTargetBy(bomber));
     Optional<Territory> maxBombingTerritory = Optional.empty();
     int maxBombingScore = MIN_BOMBING_SCORE;
+    Optional<Territory> maxIdleFactoryTerritory = Optional.empty();
+    int maxIdleFactoryScore = MIN_BOMBING_SCORE;
     for (final Territory t : bomberTargetTerritories) {
       final List<Unit> targetUnits = t.getMatches(bombingTargetMatch);
-      if (!targetUnits.isEmpty() && canAirSafelyLandAfterAttack(bomber, t)) {
+      final RaidTargetState targetState = raidTargetState(targetUnits, t);
+      if ((targetState == RaidTargetState.PRODUCING || targetState == RaidTargetState.IDLE_FACTORY)
+          && canAirSafelyLandAfterAttack(bomber, t)) {
         final int noAaBombingDefense =
             t.anyUnitsMatch(Matches.unitIsAaForBombingThisUnitOnly()) ? 0 : 1;
         int maxDamageProduction = TerritoryAttachment.getProduction(t);
@@ -2248,11 +2284,22 @@ public class ProCombatMoveAi {
         final int remainingDamagePotential =
             maxDamageProduction + neededDamageUnits - 3 * sameTargetBombersCount;
         final int bombingScore = (1 + 9 * noAaBombingDefense) * remainingDamagePotential;
-        if (bombingScore >= maxBombingScore) {
+        if (targetState == RaidTargetState.IDLE_FACTORY) {
+          if (bombingScore >= maxIdleFactoryScore) {
+            maxIdleFactoryScore = bombingScore;
+            maxIdleFactoryTerritory = Optional.of(t);
+          }
+        } else if (bombingScore >= maxBombingScore) {
           maxBombingScore = bombingScore;
           maxBombingTerritory = Optional.of(t);
         }
       }
+    }
+    // more damage to a factory that already produces nothing only raises its repair bill, so
+    // spend the bomber on that only when it has no attack to join
+    if (maxBombingTerritory.isEmpty()
+        && sortedUnitAttackOptions.getOrDefault(bomber, Set.of()).isEmpty()) {
+      maxBombingTerritory = maxIdleFactoryTerritory;
     }
     if (maxBombingTerritory.isPresent()) {
       final Territory t = maxBombingTerritory.get();
