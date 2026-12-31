@@ -61,13 +61,14 @@ public class CollectionUtils {
     if (collection == null) throw new NullPointerException();
     if (predicate == null) throw new NullPointerException();
 
-    final ArrayList<T> result = new ArrayList<>();
-    for (final T value : collection) {
-      if (predicate.test(value)) {
-        result.add(value);
+    // A loop, not a stream: this is a hot path for the AI
+    final List<T> matches = new ArrayList<>();
+    for (final T element : collection) {
+      if (predicate.test(element)) {
+        matches.add(element);
       }
     }
-    return result;
+    return matches;
   }
 
   /**

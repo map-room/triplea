@@ -16,6 +16,7 @@ import games.strategy.triplea.attachments.UnitSupportAttachment;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.TechTracker;
 import games.strategy.triplea.delegate.battle.BattleState;
+import games.strategy.triplea.delegate.power.calculator.PowerCalculator;
 import games.strategy.triplea.delegate.power.calculator.SupportCalculator;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -124,14 +125,22 @@ public class ProPurchaseOption {
     if (isInfra) {
       hitPoints = 0;
     }
+    final boolean keepsBestRoll =
+        unitAttachment.getChooseBestRoll() || Properties.getLhtrHeavyBombers(data.getProperties());
     attack =
-        (double) unitAttachment.getAttack(player)
-            * unitAttachment.getAttackRolls(player)
+        power(
+                unitAttachment.getAttack(player),
+                unitAttachment.getAttackRolls(player),
+                keepsBestRoll,
+                data.getDiceSides())
             * quantity;
     amphibAttack = attack + 0.5 * unitAttachment.getIsMarine() * quantity;
     defense =
-        (double) unitAttachment.getDefense(player)
-            * unitAttachment.getDefenseRolls(player)
+        power(
+                unitAttachment.getDefense(player),
+                unitAttachment.getDefenseRolls(player),
+                keepsBestRoll,
+                data.getDiceSides())
             * quantity;
     transportCost = unitAttachment.getTransportCost() * quantity;
     carrierCost = unitAttachment.getCarrierCost() * quantity;
@@ -184,6 +193,13 @@ public class ProPurchaseOption {
         unitAttachment.isSuicideOnHit()
             || (unitAttachment.getIsSuicideOnAttack() && movement > 0)
             || unitAttachment.getIsSuicideOnDefense();
+  }
+
+  private static int power(
+      final int strength, final int rolls, final boolean keepsBestRoll, final int diceSides) {
+    return keepsBestRoll && rolls > 1 && strength > 0
+        ? PowerCalculator.bestRollPower(strength, rolls, diceSides)
+        : strength * rolls;
   }
 
   @Override
@@ -295,7 +311,7 @@ public class ProPurchaseOption {
       seaFactor = 4;
     }
     return calculateEfficiency(
-        0.75, 1, supportAttackFactor, supportDefenseFactor, movement, seaFactor, data);
+        0.75, 1, supportAttackFactor, supportDefenseFactor, movement * seaFactor, data);
   }
 
   /** Calculates amphibious assault efficiency coefficient. */
@@ -495,24 +511,6 @@ public class ProPurchaseOption {
       final double supportDefenseFactor,
       final double distanceFactor,
       final GameData data) {
-    return calculateEfficiency(
-        attackFactor,
-        defenseFactor,
-        supportAttackFactor,
-        supportDefenseFactor,
-        distanceFactor,
-        1,
-        data);
-  }
-
-  private double calculateEfficiency(
-      final double attackFactor,
-      final double defenseFactor,
-      final double supportAttackFactor,
-      final double supportDefenseFactor,
-      final double distanceFactor,
-      final double seaFactor,
-      final GameData data) {
     final double hitPointPerUnitFactor = (3 + (double) hitPoints / quantity);
     final double reuseFactor = isSingleUse ? SINGLE_USE_FACTOR : 1;
     final double attackValue =
@@ -523,7 +521,6 @@ public class ProPurchaseOption {
             ((2 * hitPoints) + attackValue + defenseValue)
                 * hitPointPerUnitFactor
                 * distanceFactor
-                * seaFactor
                 * reuseFactor
                 / efficiencyCost,
             30)

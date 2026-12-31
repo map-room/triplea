@@ -5,14 +5,11 @@ import static java.util.function.Predicate.not;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import games.strategy.engine.ClientFileSystemHelper;
-import games.strategy.engine.framework.lookandfeel.LookAndFeel;
+import games.strategy.engine.framework.Language;
 import games.strategy.engine.framework.lookandfeel.RelationshipColorScheme;
-import games.strategy.engine.framework.startup.ui.posted.game.DiceServerEditor;
 import games.strategy.engine.framework.system.HttpProxy;
 import games.strategy.engine.framework.system.SystemProperties;
 import games.strategy.triplea.UrlConstants;
-import games.strategy.triplea.ui.screen.UnitsDrawer;
-import java.awt.Frame;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -20,6 +17,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.prefs.BackingStoreException;
 import java.util.prefs.Preferences;
@@ -61,6 +59,8 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
       new IntegerClientSetting("BATTLE_CALC_SIMULATION_COUNT_DICE", 200);
   public static final ClientSetting<Integer> battleCalcSimulationCountLowLuck =
       new IntegerClientSetting("BATTLE_CALC_SIMULATION_COUNT_LOW_LUCK", 500);
+  public static final ClientSetting<Integer> popupBattleCalcSimulationCount =
+      new IntegerClientSetting("POPUP_BATTLE_CALC_SIMULATION_COUNT", 0);
 
   /**
    * Selects the engine-free bounded-context odds calculator at construction time: when on, {@code
@@ -80,7 +80,7 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
   public static final ClientSetting<String> defaultGameUri =
       new StringClientSetting("DEFAULT_GAME_URI_PREF");
   public static final ClientSetting<URI> diceRollerUri =
-      new UriClientSetting("DICE_ROLLER_URI", DiceServerEditor.PRODUCTION_URI);
+      new UriClientSetting("DICE_ROLLER_URI", URI.create(UrlConstants.PROD_DICE_SERVER));
   public static final ClientSetting<Integer> fasterArrowKeyScrollMultiplier =
       new IntegerClientSetting("FASTER_ARROW_KEY_SCROLL_MULTIPLIER", 2);
   public static final ClientSetting<Boolean> spaceBarConfirmsCasualties =
@@ -101,6 +101,10 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
   public static final ClientSetting<URI> lobbyUri =
       new UriClientSetting("LOBBY_URI", URI.create(UrlConstants.PROD_LOBBY));
 
+  /** Language of the UI, applied when the game starts. */
+  public static final ClientSetting<Language> language =
+      new EnumClientSetting<>(Language.class, "LANGUAGE", Language.ENGLISH);
+
   public static final ClientSetting<char[]> lobbyLoginName =
       new ProtectedStringClientSetting("LOBBY_LOGIN_NAME");
   public static final ClientSetting<char[]> lobbySavedPassword =
@@ -108,12 +112,20 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
   public static final BooleanClientSetting lockMap = new BooleanClientSetting("LOCK_MAP");
   public static final BooleanClientSetting loginAnonymously =
       new BooleanClientSetting("LOGIN_ANONYMOUSLY", true);
+
+  private static final AtomicReference<String> lookAndFeelDefault = new AtomicReference<>();
+
+  /**
+   * Class name of the Swing look-and-feel. It has no default until the UI registers one through
+   * {@link #setLookAndFeelDefault(String)}, because the default depends on the installed Swing
+   * look-and-feels.
+   */
   public static final ClientSetting<String> lookAndFeel =
-      new StringClientSetting("LOOK_AND_FEEL_PREF", LookAndFeel.getDefaultLookAndFeelClassName());
+      new StringClientSetting("LOOK_AND_FEEL_PREF", lookAndFeelDefault::get);
 
   /**
    * Global UI scale as a percentage of the look-and-feel's default size; 100 leaves the UI
-   * untouched. {@link LookAndFeel} translates this into a scaled {@code defaultFont}, from which
+   * untouched. {@code LookAndFeel} translates this into a scaled {@code defaultFont}, from which
    * FlatLaf derives the scale for both fonts and component sizes.
    */
   public static final ClientSetting<Integer> uiScalePercent =
@@ -125,6 +137,8 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
       new IntegerClientSetting("MAP_EDGE_SCROLL_ZONE_SIZE", 30);
   public static final ClientSetting<Integer> mapZoomFactor =
       new IntegerClientSetting("MAP_ZOOM_FACTOR", 10);
+  public static final ClientSetting<Path> lastExportFolderPath =
+      new PathClientSetting("LAST_EXPORT_FOLDER_PATH");
   public static final ClientSetting<Path> mapFolderOverride =
       new PathClientSetting("MAP_FOLDER_OVERRIDE");
   public static final ClientSetting<Boolean> notifyAllUnitsMoved =
@@ -150,12 +164,21 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
       new IntegerClientSetting("SERVER_START_GAME_SYNC_WAIT_TIME", 180);
   public static final ClientSetting<Boolean> showBattlesWhenObserving =
       new BooleanClientSetting("SHOW_BATTLES_WHEN_OBSERVING", true);
+  public static final ClientSetting<Boolean> showBattleTuv =
+      new BooleanClientSetting("SHOW_BATTLE_TUV", true);
   public static final ClientSetting<Boolean> showBetaFeatures =
       new BooleanClientSetting("SHOW_BETA_FEATURES");
-  public static final ClientSetting<Boolean> useWebsocketNetwork =
-      new BooleanClientSetting("USE_WEBSOCKET_NETWORK");
-  public static final ClientSetting<Boolean> doNotRedrawMap =
-      new BooleanClientSetting("DO_NOT_REDRAW_MAP");
+  public static final ClientSetting<Boolean> useWebsocketTransport =
+      new BooleanClientSetting("USE_WEBSOCKET_TRANSPORT");
+
+  /**
+   * When true, new save files are written in the experimental text (JSONL) format instead of Java
+   * serialization. Games sent to other players stay binary. Reading auto-detects the format
+   * regardless of this setting, so text and legacy saves always load.
+   */
+  public static final BooleanClientSetting writeTextSaveFormat =
+      new BooleanClientSetting("WRITE_TEXT_SAVE_FORMAT", false);
+
   public static final ClientSetting<Boolean> showSerializeFeatures =
       new BooleanClientSetting("SHOW_SERIALIZE_FEATURES");
   public static final BooleanClientSetting showChatTimeSettings =
@@ -164,8 +187,22 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
       new BooleanClientSetting("SHOW_COMMENT_LOG");
   public static final BooleanClientSetting soundEnabled =
       new BooleanClientSetting("SOUND_ENABLED", true);
-  public static final ClientSetting<Long> lastCheckForEngineUpdate =
-      new LongClientSetting("LAST_CHECK_FOR_ENGINE_UPDATE_EPOCH_MILLI", 0);
+
+  /**
+   * When true, updates are installed from inside TripleA instead of only pointing to the download
+   * page. Lets players try this before it becomes the only way, which ends this setting.
+   */
+  public static final BooleanClientSetting useInstall4jUpdater =
+      new BooleanClientSetting("USE_INSTALL4J_UPDATER");
+
+  /** Set while an installer replaces this version. If the next start is still it, that failed. */
+  public static final ClientSetting<String> versionBeforeUpdate =
+      new StringClientSetting("VERSION_BEFORE_UPDATE");
+
+  /** When false, the engine offers only the updates that every player should have. */
+  public static final BooleanClientSetting updateToEveryBuild =
+      new BooleanClientSetting("UPDATE_TO_EVERY_BUILD");
+
   public static final ClientSetting<Long> lastCheckForMapUpdates =
       new LongClientSetting("TRIPLEA_LAST_CHECK_FOR_MAP_UPDATES_EPOCH_MILLI", 0);
   public static final ClientSetting<Boolean> promptToDownloadTutorialMap =
@@ -175,11 +212,17 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
           RelationshipColorScheme.class,
           "RELATIONSHIP_COLOR_SCHEME",
           RelationshipColorScheme.STANDARD);
-  public static final ClientSetting<UnitsDrawer.UnitFlagDrawMode> unitFlagDrawMode =
-      new EnumClientSetting<>(
-          UnitsDrawer.UnitFlagDrawMode.class,
-          "UNIT_FLAG_DRAW_MODE",
-          UnitsDrawer.UnitFlagDrawMode.NONE);
+  public static final ClientSetting<Integer> customWarColor =
+      new IntegerClientSetting(
+          "CUSTOM_WAR_COLOR", RelationshipColorScheme.STANDARD.getWar().getRGB());
+  public static final ClientSetting<Integer> customAlliedColor =
+      new IntegerClientSetting(
+          "CUSTOM_ALLIED_COLOR", RelationshipColorScheme.STANDARD.getAllied().getRGB());
+  public static final ClientSetting<Integer> customNeutralColor =
+      new IntegerClientSetting(
+          "CUSTOM_NEUTRAL_COLOR", RelationshipColorScheme.STANDARD.getNeutral().getRGB());
+  public static final ClientSetting<UnitFlagDrawMode> unitFlagDrawMode =
+      new EnumClientSetting<>(UnitFlagDrawMode.class, "UNIT_FLAG_DRAW_MODE", UnitFlagDrawMode.NONE);
   public static final ClientSetting<Integer> wheelScrollAmount =
       new IntegerClientSetting("WHEEL_SCROLL_AMOUNT", 60);
   public static final ClientSetting<String> playerName =
@@ -229,12 +272,12 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
   private final Class<T> type;
 
   private final String name;
-  private final @Nullable T defaultValue;
+  private final Supplier<T> defaultValue;
   private final Collection<Consumer<GameSetting<T>>> listeners = new CopyOnWriteArrayList<>();
 
   /** Initializes a new instance of {@code ClientSetting} with no default value. */
   protected ClientSetting(final Class<T> type, final String name) {
-    this(type, name, null);
+    this(type, name, () -> null);
   }
 
   /**
@@ -243,8 +286,19 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
    * @param defaultValue The default value or {@code null} if no default value.
    */
   protected ClientSetting(final Class<T> type, final String name, final @Nullable T defaultValue) {
+    this(type, name, () -> defaultValue);
+  }
+
+  /**
+   * Initializes a new instance of {@code ClientSetting} whose default value is looked up on each
+   * use.
+   *
+   * @param defaultValue Supplies the default value, or {@code null} if there is no default value.
+   */
+  protected ClientSetting(final Class<T> type, final String name, final Supplier<T> defaultValue) {
     Preconditions.checkNotNull(type);
     Preconditions.checkNotNull(name);
+    Preconditions.checkNotNull(defaultValue);
 
     this.type = type;
     this.name = name;
@@ -278,8 +332,9 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
     listeners.remove(listener);
   }
 
-  public static void showSettingsWindow(final Frame owner) {
-    SettingsWindow.INSTANCE.open(owner);
+  /** Sets the default of {@link #lookAndFeel}; called by the UI before it reads the setting. */
+  public static void setLookAndFeelDefault(final String lookAndFeelClassName) {
+    lookAndFeelDefault.set(Preconditions.checkNotNull(lookAndFeelClassName));
   }
 
   /** Persists all pending client setting changes to the backing store. */
@@ -343,7 +398,7 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
   }
 
   private boolean isDefaultValue(final T value) {
-    return value.equals(defaultValue);
+    return value.equals(defaultValue.get());
   }
 
   private @Nullable String encodeValueOrElseCurrent(final T value) {
@@ -380,7 +435,7 @@ public abstract class ClientSetting<T> implements GameSetting<T> {
 
   @Override
   public final Optional<T> getDefaultValue() {
-    return Optional.ofNullable(defaultValue);
+    return Optional.ofNullable(defaultValue.get());
   }
 
   @Override

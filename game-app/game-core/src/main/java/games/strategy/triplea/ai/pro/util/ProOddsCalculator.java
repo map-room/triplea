@@ -16,11 +16,9 @@ import games.strategy.triplea.odds.calculator.IBattleCalculator;
 import games.strategy.triplea.util.TuvUtils;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
-import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 import org.triplea.java.collections.CollectionUtils;
 
 /** Pro AI odds calculator. */
@@ -28,24 +26,24 @@ public class ProOddsCalculator {
   /** How close to the capture floor, in percent, a capture estimate gets re-run. */
   private static final double BORDERLINE_CAPTURE_PERCENTAGE = 10;
 
-  /**
-   * Cache key for a single battle-calc invocation within one AI decision. Unit collections are
-   * reduced to UUID sets so repeated calls with the same logical armies hit the cache regardless of
-   * collection type or ordering.
-   */
-  private record BattleCalcKey(
-      Territory territory,
-      Set<UUID> attackerIds,
-      Set<UUID> defenderIds,
-      Set<UUID> bombardIds,
-      boolean checkSubmerge,
-      boolean retreatWhenOnlyAirLeft) {}
-
   private final IBattleCalculator calc;
   private boolean stopped = false;
+  private int retreatAfterRound = -1;
 
-  /** Per-decision memoization cache; must be cleared at the start of each AI decision. */
-  private final HashMap<BattleCalcKey, ProBattleResult> decisionCache = new HashMap<>();
+  /**
+   * What tells two simulated battles apart. Everything else a simulation reads stays the same until
+   * {@link ProData} is initialized again, which drops the remembered results. The units are lists
+   * because their order can change the result.
+   */
+  private record Battle(
+      Territory territory,
+      List<Unit> attackingUnits,
+      List<Unit> defendingUnits,
+      List<Unit> bombardingUnits,
+      List<Integer> hits,
+      boolean checkSubmerge,
+      boolean retreatWhenOnlyAirLeft,
+      int retreatAfterRound) {}
 
   public ProOddsCalculator(final IBattleCalculator calc) {
     this.calc = calc;
@@ -53,11 +51,6 @@ public class ProOddsCalculator {
 
   public void stop() {
     stopped = true;
-  }
-
-  /** Clears the per-decision battle-calc cache. Call once at the start of each AI decision. */
-  public void clearDecisionCache() {
-    decisionCache.clear();
   }
 
   /**
@@ -124,16 +117,6 @@ public class ProOddsCalculator {
           1);
     }
     return callBattleCalc(proData, t, attackingUnits, defendingUnits, bombardingUnits);
-  }
-
-  public ProBattleResult estimateAttackBattleResults(
-      final ProData proData, final ProTerritory proTerritory, final Collection<Unit> defenders) {
-    return estimateAttackBattleResults(
-        proData,
-        proTerritory.getTerritory(),
-        proTerritory.getMaxEnemyUnits(),
-        defenders,
-        proTerritory.getMaxEnemyBombardUnits());
   }
 
   public ProBattleResult estimateDefendBattleResults(
@@ -246,10 +229,12 @@ public class ProOddsCalculator {
       final Collection<Unit> bombardingUnits,
       final int rounds) {
     calc.setRetreatAfterRound(rounds);
+    retreatAfterRound = rounds;
     try {
       return callBattleCalc(proData, t, attackingUnits, defendingUnits, bombardingUnits, true);
     } finally {
       calc.setRetreatAfterRound(-1);
+      retreatAfterRound = -1;
     }
   }
 
@@ -282,7 +267,7 @@ public class ProOddsCalculator {
         proData, t, attackingUnits, defendingUnits, bombardingUnits, checkSubmerge, false);
   }
 
-  /** Simulates the specified battle. */
+  /** Simulates the specified battle, or returns the result of an earlier identical simulation. */
   private ProBattleResult callBattleCalc(
       final ProData proData,
       final Territory t,
@@ -291,25 +276,51 @@ public class ProOddsCalculator {
       final Collection<Unit> bombardingUnits,
       final boolean checkSubmerge,
       final boolean retreatWhenOnlyAirLeft) {
-    final GameData data = t.getData();
-
     if (stopped || attackingUnits.isEmpty() || defendingUnits.isEmpty()) {
       return new ProBattleResult();
     }
-
-    // Check per-decision cache before running expensive Monte Carlo simulations.
-    final BattleCalcKey cacheKey =
-        new BattleCalcKey(
+    final Battle battle =
+        new Battle(
             t,
-            attackingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
-            defendingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
-            bombardingUnits.stream().map(Unit::getId).collect(Collectors.toSet()),
+            List.copyOf(attackingUnits),
+            List.copyOf(defendingUnits),
+            List.copyOf(bombardingUnits),
+            Stream.of(attackingUnits, defendingUnits, bombardingUnits)
+                .flatMap(Collection::stream)
+                .map(Unit::getHits)
+                .toList(),
+            checkSubmerge,
+            retreatWhenOnlyAirLeft,
+            retreatAfterRound);
+    final ProBattleResult known = proData.getBattleResults().get(battle);
+    if (known != null) {
+      return known;
+    }
+    final ProBattleResult result =
+        simulateBattle(
+            proData,
+            t,
+            t.isWater() ? withoutAlliedCargo(attackingUnits) : attackingUnits,
+            defendingUnits,
+            bombardingUnits,
             checkSubmerge,
             retreatWhenOnlyAirLeft);
-    final ProBattleResult cached = decisionCache.get(cacheKey);
-    if (cached != null) {
-      return cached;
+    // NaN if the calculator has no data yet
+    if (!Double.isNaN(result.getWinPercentage())) {
+      proData.getBattleResults().put(battle, result);
     }
+    return result;
+  }
+
+  private ProBattleResult simulateBattle(
+      final ProData proData,
+      final Territory t,
+      final Collection<Unit> attackingUnits,
+      final Collection<Unit> defendingUnits,
+      final Collection<Unit> bombardingUnits,
+      final boolean checkSubmerge,
+      final boolean retreatWhenOnlyAirLeft) {
+    final GameData data = t.getData();
 
     final GamePlayer attacker = CollectionUtils.getAny(attackingUnits).getOwner();
     final GamePlayer defender = CollectionUtils.getAny(defendingUnits).getOwner();
@@ -374,12 +385,8 @@ public class ProOddsCalculator {
     final double winPercentage = results.getAttackerWinPercent() * 100;
     final Collection<Unit> averageAttackersRemaining = results.getAverageAttackingUnitsRemaining();
     final Collection<Unit> averageDefendersRemaining = results.getAverageDefendingUnitsRemaining();
-    final List<Unit> mainCombatAttackers =
-        CollectionUtils.getMatches(
-            attackingUnits, Matches.unitCanBeInBattle(true, !t.isWater(), 1, true));
-    final List<Unit> mainCombatDefenders =
-        CollectionUtils.getMatches(
-            defendingUnits, Matches.unitCanBeInBattle(false, !t.isWater(), 1, true));
+    final List<Unit> mainCombatAttackers = mainCombat(attackingUnits, true, t);
+    final List<Unit> mainCombatDefenders = mainCombat(defendingUnits, false, t);
     double tuvSwing =
         results.getAverageTuvSwing(
             attacker, mainCombatAttackers, defender, mainCombatDefenders, data);
@@ -393,15 +400,6 @@ public class ProOddsCalculator {
               .getAverageTuvOfUnitsLeftOver(proData.getUnitValueMap(), proData.getUnitValueMap())
               .getFirst();
       tuvSwing = remainingUnitValue - attackingUnitValue;
-    }
-
-    // Add TUV swing for transported units
-    final List<Unit> defendingTransportedUnits =
-        CollectionUtils.getMatches(defendingUnits, Matches.unitIsBeingTransported());
-    if (t.isWater() && !defendingTransportedUnits.isEmpty()) {
-      final double transportedUnitValue =
-          TuvUtils.getTuv(defendingTransportedUnits, proData.getUnitValueMap());
-      tuvSwing += transportedUnitValue * winPercentage / 100;
     }
 
     // Remove TUV and add to remaining units for defenders that can submerge before battle
@@ -436,7 +434,6 @@ public class ProOddsCalculator {
             averageDefendersRemaining,
             results.getAverageBattleRoundsFought(),
             capture);
-    decisionCache.put(cacheKey, result);
     return result;
   }
 
@@ -477,21 +474,31 @@ public class ProOddsCalculator {
     return new ProBattleResult(100, tuvSwing, true, survivingAttackers, List.of(), 1);
   }
 
+  /** The standard calculator leaves an ally's cargo out of the survivors, so it would seem lost. */
+  private static Collection<Unit> withoutAlliedCargo(final Collection<Unit> attackingUnits) {
+    final Predicate<Unit> aboardAnAlly =
+        unit ->
+            unit.getTransportedBy() != null
+                && !unit.getTransportedBy().isOwnedBy(unit.getOwner())
+                // otherwise the unit may be the attacker's own, aboard an ally's transport
+                && attackingUnits.contains(unit.getTransportedBy());
+    return CollectionUtils.getMatches(
+        attackingUnits, Matches.unitIsLand().and(aboardAnAlly).negate());
+  }
+
+  /**
+   * The units that can be lost in the battle: those that fight, and at sea the cargo, aboard or
+   * planned.
+   */
   private static List<Unit> mainCombat(
       final Collection<Unit> units, final boolean attacking, final Territory t) {
+    final Predicate<Unit> fights = Matches.unitCanBeInBattle(attacking, !t.isWater(), 1, true);
     return CollectionUtils.getMatches(
-        units, Matches.unitCanBeInBattle(attacking, !t.isWater(), 1, true));
+        units, t.isWater() ? fights.or(Matches.unitIsLand()) : fights);
   }
 
   /** Percent of simulated battles the attacker won with a land unit left. */
   private static double capturePercentage(final AggregateResults results) {
-    final long captures =
-        results.getResults().stream()
-            .filter(
-                r ->
-                    r.attackerWon()
-                        && r.getRemainingAttackingUnits().stream().anyMatch(Matches.unitIsLand()))
-            .count();
-    return 100.0 * captures / results.getResults().size();
+    return 100.0 * results.getAttackerCaptureCount() / results.getRollCount();
   }
 }

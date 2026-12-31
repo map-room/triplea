@@ -52,8 +52,7 @@ class AmphibRearFerry4709Test {
   @Test
   void americansDoNotFerryCentralUnitedStatesTroopsToCentralAmerica() {
     final List<String> amphibLines = new ArrayList<>();
-    final var previous = ProLogUi.getExternalHandler();
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           if (msg.contains("unloading to") || msg.contains("to the rear")) {
             synchronized (amphibLines) {
@@ -70,7 +69,7 @@ class AmphibRearFerry4709Test {
                   new NoncombatMoveRequest(americansRound1Noncombat(), SEED, "amphib-4709"))
               .moves();
     } finally {
-      ProLogUi.setExternalHandler(previous);
+      ProLogUi.setLogSink(null);
     }
 
     // Only an unload from a sea zone is a ferry; a mech infantry driving overland to Central

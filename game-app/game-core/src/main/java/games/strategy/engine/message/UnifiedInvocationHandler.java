@@ -1,10 +1,10 @@
 package games.strategy.engine.message;
 
 import games.strategy.engine.message.unifiedmessenger.UnifiedMessenger;
+import java.awt.EventQueue;
 import java.io.Serializable;
 import java.lang.reflect.Method;
 import java.util.Optional;
-import javax.swing.SwingUtilities;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -49,13 +49,14 @@ class UnifiedInvocationHandler extends WrappedInvocationHandler {
       return null;
     }
 
-    if (SwingUtilities.isEventDispatchThread()) {
+    if (EventQueue.isDispatchThread()) {
       log.info("Blocking network operation performed from EDT", new Exception());
     }
 
     final RemoteMethodCallResults response = messenger.invokeAndWait(endPointName, remoteMethodMsg);
     if (response.getException() != null) {
-      throw new RuntimeException("Exception on remote", response.getException());
+      throw new RuntimeException(
+          RemoteMethodCallResults.EXCEPTION_ON_REMOTE, response.getException());
     }
     // Wrap into Optional if the method declares Optional as its return type.
     // Optional is not serializable, so it would come as an unwrapped value over the network.

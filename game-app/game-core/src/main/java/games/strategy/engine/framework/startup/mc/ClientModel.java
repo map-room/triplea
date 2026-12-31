@@ -6,27 +6,21 @@ import static games.strategy.engine.framework.CliProperties.TRIPLEA_HOST;
 import static games.strategy.engine.framework.CliProperties.TRIPLEA_NAME;
 import static games.strategy.engine.framework.CliProperties.TRIPLEA_PORT;
 
-import com.google.common.base.Preconditions;
-import games.strategy.engine.chat.ChatMessagePanel.ChatSoundProfile;
-import games.strategy.engine.chat.ChatPanel;
+import com.google.common.annotations.VisibleForTesting;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.framework.ClientGame;
 import games.strategy.engine.framework.GameDataManager;
 import games.strategy.engine.framework.GameObjectStreamFactory;
-import games.strategy.engine.framework.GameRunner;
 import games.strategy.engine.framework.GameState;
+import games.strategy.engine.framework.I18n;
+import games.strategy.engine.framework.UpdateNeededHandler;
 import games.strategy.engine.framework.message.PlayerListing;
-import games.strategy.engine.framework.network.ui.ChangeGameOptionsClientAction;
-import games.strategy.engine.framework.network.ui.ChangeGameToSaveGameClientAction;
-import games.strategy.engine.framework.network.ui.SetMapClientAction;
 import games.strategy.engine.framework.startup.launcher.IServerReady;
 import games.strategy.engine.framework.startup.launcher.LaunchAction;
-import games.strategy.engine.framework.startup.launcher.ServerLauncher;
+import games.strategy.engine.framework.startup.launcher.MapNotFoundException;
 import games.strategy.engine.framework.startup.login.ClientLogin;
-import games.strategy.engine.framework.startup.ui.ClientOptions;
 import games.strategy.engine.framework.startup.ui.PlayerTypes;
 import games.strategy.engine.framework.startup.ui.panels.main.game.selector.GameSelectorModel;
-import games.strategy.engine.framework.ui.background.WaitWindow;
 import games.strategy.engine.message.RemoteName;
 import games.strategy.engine.player.Player;
 import games.strategy.net.ClientMessengerFactory;
@@ -35,14 +29,11 @@ import games.strategy.net.IClientMessenger;
 import games.strategy.net.IMessengerErrorListener;
 import games.strategy.net.INode;
 import games.strategy.net.Messengers;
-import games.strategy.net.websocket.ClientNetworkBridge;
-import games.strategy.net.websocket.WebsocketNetworkBridge;
-import games.strategy.triplea.UrlConstants;
+import games.strategy.net.NetworkVersion;
+import games.strategy.net.websocket.transport.WebsocketClientMessenger;
 import games.strategy.triplea.settings.ClientSetting;
-import java.awt.Component;
-import java.awt.Frame;
 import java.io.ByteArrayInputStream;
-import java.net.URI;
+import java.io.IOException;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,17 +43,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
-import javax.swing.JOptionPane;
-import javax.swing.SwingUtilities;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
-import org.triplea.java.Interruptibles;
+import org.triplea.game.chat.ChatModel;
 import org.triplea.java.ThreadRunner;
 import org.triplea.java.concurrency.AsyncRunner;
-import org.triplea.swing.EventThreadJOptionPane;
-import org.triplea.swing.SwingAction;
-import org.triplea.swing.SwingComponents;
 
 /** Represents a network aware game client connecting to another game that is acting as a server. */
 @Slf4j
@@ -74,16 +60,13 @@ public class ClientModel implements IMessengerErrorListener {
           IServerReady.class);
   private final GameObjectStreamFactory objectStreamFactory = new GameObjectStreamFactory(null);
   private final GameSelectorModel gameSelectorModel;
-  private final Runnable showSelectType;
-  private final WaitWindow gameLoadingWindow;
+  private final ClientModelUi ui;
   private final LaunchAction launchAction;
   private final PlayerTypes.Type clientType;
   private IRemoteModelListener listener = IRemoteModelListener.NULL_LISTENER;
   private Messengers messengers;
   private IClientMessenger messenger;
-  private ClientNetworkBridge clientNetworkBridge;
-  private Component ui;
-  @Getter private ChatPanel chatPanel;
+  @Getter private ChatModel chatModel;
   private ClientGame game;
   private boolean hostIsHeadlessBot = false;
   // we set the game data to be null, since we are a client game, and the game data lives on the
@@ -102,11 +85,7 @@ public class ClientModel implements IMessengerErrorListener {
 
         @Override
         public void cannotJoinGame(final String reason) {
-          SwingUtilities.invokeLater(
-              () -> {
-                showSelectType.run();
-                EventThreadJOptionPane.showMessageDialog(ui, "Could not join game: " + reason);
-              });
+          ui.showCannotJoinGame(reason);
         }
       };
   private Map<String, Boolean> playersEnabledListing = new HashMap<>();
@@ -124,6 +103,10 @@ public class ClientModel implements IMessengerErrorListener {
         public void gameReset() {
           objectStreamFactory.setData(null);
           showMainFrame.run();
+          // A bot saves the game itself, and its players go on from that
+          if (game != null && !hostIsHeadlessBot && game.isWorthSaving()) {
+            ui.offerToSave(game);
+          }
         }
 
         @Override
@@ -137,25 +120,17 @@ public class ClientModel implements IMessengerErrorListener {
 
   public ClientModel(
       final GameSelectorModel gameSelectorModel,
-      final Runnable showSelectType,
+      final ClientModelUi ui,
       final LaunchAction launchAction,
       final Runnable showMainFrame,
       final Runnable clientLeftGame,
       final PlayerTypes.Type clientType) {
     this.launchAction = launchAction;
-    this.showSelectType = showSelectType;
+    this.ui = ui;
     this.gameSelectorModel = gameSelectorModel;
     this.showMainFrame = showMainFrame;
     this.clientType = clientType;
     this.clientLeftGame = clientLeftGame;
-    final Interruptibles.Result<WaitWindow> window =
-        Interruptibles.awaitResult(() -> SwingAction.invokeAndWaitResult(WaitWindow::new));
-    if (!window.completed) {
-      throw new IllegalStateException("Error while creating WaitWindow");
-    }
-    gameLoadingWindow =
-        window.result.orElseThrow(
-            () -> new IllegalStateException("Constructor did not return instance"));
   }
 
   public void setRemoteModelListener(@Nonnull final IRemoteModelListener listener) {
@@ -164,7 +139,7 @@ public class ClientModel implements IMessengerErrorListener {
         .exceptionally(e -> log.warn("Network communication error", e));
   }
 
-  private static ClientProps getProps(final Component ui) {
+  private Optional<ClientProps> getProps() {
     if (System.getProperty(TRIPLEA_CLIENT, "false").equals("true") && GameState.notStarted()) {
       final ClientProps props =
           ClientProps.builder()
@@ -173,33 +148,21 @@ public class ClientModel implements IMessengerErrorListener {
               .port(Integer.parseInt(checkNotNull(System.getProperty(TRIPLEA_PORT))))
               .build();
       GameState.setStarted();
-      return props;
+      return Optional.of(props);
     }
     // load in the saved name!
     final String playername = ClientSetting.playerName.getValueOrThrow();
-    final Interruptibles.Result<ClientProps> result =
-        Interruptibles.awaitResult(
-            () ->
-                SwingAction.invokeAndWaitResult(
-                    () -> {
-                      final ClientOptions options =
-                          new ClientOptions(ui, playername, GameRunner.PORT, "127.0.0.1");
-                      options.setLocationRelativeTo(ui);
-                      options.setVisible(true);
-                      options.dispose();
-                      if (!options.getOkPressed()) {
-                        return null;
-                      }
-                      return ClientProps.builder()
-                          .host(options.getAddress())
-                          .name(options.getName())
-                          .port(options.getPort())
-                          .build();
-                    }));
-    if (!result.completed) {
-      throw new IllegalStateException("Error during component creation of ClientOptions.");
+    return ui.promptForClientProps(playername);
+  }
+
+  /** Tells the player who has to update, us or the host. */
+  @VisibleForTesting
+  void showOtherNetworkVersion(final int hostVersion) {
+    if (hostVersion > NetworkVersion.CURRENT) {
+      UpdateNeededHandler.handle(I18n.text("setup.ClientModel.hostIsNewer"));
+    } else {
+      ui.showLoginFailed(I18n.text("setup.ClientModel.hostIsOutdated"));
     }
-    return result.result.orElse(null);
   }
 
   /**
@@ -207,78 +170,51 @@ public class ClientModel implements IMessengerErrorListener {
    * connected (user messaging will be handled by this method). Method returns true if successfully
    * connected.
    */
-  public boolean createClientMessenger(final Component ui) {
-    this.ui = JOptionPane.getFrameForComponent(ui);
+  public boolean createClientMessenger() {
     gameDataOnStartup = gameSelectorModel.getGameData();
     gameSelectorModel.setCanSelect(false);
     // load in the saved name!
-    final ClientProps props = getProps(this.ui);
+    final ClientProps props = getProps().orElse(null);
     if (props == null) {
       return false;
     }
     ClientSetting.playerName.setValueAndFlush(props.getName());
     final int port = props.getPort();
     if (port >= 65_536 || port <= 0) {
-      EventThreadJOptionPane.showMessageDialog(
-          this.ui, "Invalid Port: " + port, "Error", JOptionPane.ERROR_MESSAGE);
+      ui.showInvalidPort(port);
       return false;
     }
+    final ClientLogin login = new ClientLogin(ui);
     try {
-      messenger =
-          ClientMessengerFactory.newClientMessenger(
-              props, objectStreamFactory, new ClientLogin(this.ui));
-
-      if (ClientSetting.useWebsocketNetwork.getValue().orElse(false)) {
-        final URI serverURI =
-            URI.create("ws://" + props.getHost() + ":" + ServerLauncher.RELAY_SERVER_PORT);
-        clientNetworkBridge = new WebsocketNetworkBridge(serverURI);
-      } else {
-        clientNetworkBridge = ClientNetworkBridge.NO_OP_SENDER;
-      }
+      messenger = ClientMessengerFactory.newClientMessenger(props, objectStreamFactory, login);
     } catch (final CouldNotLogInException e) {
-      EventThreadJOptionPane.showMessageDialog(this.ui, e.getMessage());
+      if (login.getHostNetworkVersion() == NetworkVersion.CURRENT) {
+        ui.showLoginFailed(e.getMessage());
+      } else {
+        showOtherNetworkVersion(login.getHostNetworkVersion());
+      }
       return false;
     } catch (final Exception ioe) {
       log.info("Error connecting to host", ioe);
-      SwingComponents.showError(
-          ui,
-          "Error Connecting to Host",
-          "Error: "
-              + ioe.getMessage()
-              +
-"""
-
-
-Check:
-"""
-              + "- The host is running\n"
-              + "- You have the right port and IP address\n"
-              + "- The host should use and can check their public IP address by "
-              + "visiting 'whatismyip.com'\n"
-              + "- The host can check that they are able to connect to their own game\n"
-              + "using their public IP\n"
-              + "Additional help can be found on the user-guide: "
-              + UrlConstants.USER_GUIDE);
+      ui.showConnectionError(ioe.getMessage());
       return false;
     }
-    messenger.addErrorListener(this);
-
+    if (login.getHostNetworkVersion() != NetworkVersion.CURRENT) {
+      // A host from before these versions were checked lets everyone in.
+      messenger.shutDown();
+      showOtherNetworkVersion(login.getHostNetworkVersion());
+      return false;
+    }
     this.messengers = new Messengers(messenger);
+    // After the messengers, which release callers that wait for the host: the UI thread can be one,
+    // and this listener waits for that thread.
+    messenger.addErrorListener(this);
     messengers.registerChannelSubscriber(channelListener, IClientChannel.CHANNEL_NAME);
 
-    chatPanel =
-        ChatPanel.newChatPanel(
-            messengers, ServerModel.CHAT_NAME, ChatSoundProfile.GAME, clientNetworkBridge);
+    chatModel = launchAction.createChatModel(ServerModel.CHAT_NAME, messengers);
     if (getIsServerHeadlessTest()) {
       gameSelectorModel.setClientModelForHostBots(this);
-      chatPanel
-          .getChatMessagePanel()
-          .addServerMessage(
-              "Welcome to an automated dedicated host service (a host bot). "
-                  + "\nIf anyone disconnects, the autosave will be reloaded (a save might "
-                  + "be loaded right now). "
-                  + "\nYou can get the current save, or you can load a save (only saves that "
-                  + "it has the map for).");
+      ui.showHostBotWelcome(chatModel);
     }
     messengers.registerRemote(
         observerWaitingToJoin, ServerModel.getObserverWaitingToStartName(messenger.getLocalNode()));
@@ -295,7 +231,7 @@ Check:
     return true;
   }
 
-  private IServerStartupRemote getServerStartup() {
+  public IServerStartupRemote getServerStartup() {
     return (IServerStartupRemote) messengers.getRemote(ServerModel.SERVER_REMOTE_NAME);
   }
 
@@ -307,8 +243,8 @@ Check:
       messenger.shutDown();
       messenger.removeErrorListener(this);
       objectStreamFactory.setData(null);
-      if (chatPanel != null) {
-        chatPanel.deleteChat();
+      if (chatModel != null) {
+        chatModel.cancel();
       }
       hostIsHeadlessBot = false;
       gameSelectorModel.setIsHostHeadlessBot(false);
@@ -318,16 +254,11 @@ Check:
 
   private void startGame(
       final byte[] gameData, final Map<String, INode> players, final boolean gameRunning) {
-    SwingUtilities.invokeLater(
-        () -> {
-          gameLoadingWindow.setVisible(true);
-          gameLoadingWindow.setLocationRelativeTo(JOptionPane.getFrameForComponent(ui));
-          gameLoadingWindow.showWait();
-        });
+    ui.showGameLoading();
     try {
       startGameInNewThread(gameData, players, gameRunning);
     } catch (final RuntimeException e) {
-      gameLoadingWindow.doneWait();
+      ui.hideGameLoading();
       throw e;
     }
   }
@@ -337,6 +268,7 @@ Check:
     // this normally takes a couple seconds, but can take up to 60 seconds for a huge game
     final GameData data = GameDataManager.loadGame(new ByteArrayInputStream(gameData)).orElse(null);
     if (data == null) {
+      ui.hideGameLoading();
       return;
     }
     objectStreamFactory.setData(data);
@@ -346,32 +278,57 @@ Check:
             .filter(e -> e.getValue().equals(messenger.getLocalNode().getName()))
             .collect(Collectors.toMap(Map.Entry::getKey, e -> clientType));
     final Set<Player> playerSet = data.getGameLoader().newPlayers(playerMapping);
-    game = new ClientGame(data, playerSet, players, messengers, clientNetworkBridge);
-    SwingUtilities.invokeLater(() -> JOptionPane.getFrameForComponent(ui).setVisible(false));
+    game = new ClientGame(data, playerSet, players, messengers);
+    ui.hideMainFrame();
     ThreadRunner.runInNewThread(
         () -> {
           try {
             // game will be null if we loose the connection
             if (game != null) {
               try {
-                data.getGameLoader()
-                    .startGame(game, playerSet, launchAction, getChatPanel().getChat());
+                data.getGameLoader().startGame(game, playerSet, launchAction, chatModel.getChat());
+              } catch (final MapNotFoundException e) {
+                // The thrower prompts the user to download the map.
+                leaveGameThatFailedToStart();
+                return;
               } catch (final Exception e) {
                 log.error("Failed to start Game", e);
-                game.shutDown();
-                messenger.shutDown();
-                gameLoadingWindow.doneWait();
-                // an ugly hack, we need a better way to get the main frame
-                clientLeftGame.run();
+                leaveGameThatFailedToStart();
+                return;
               }
             }
             if (!gameRunning) {
-              ((IServerReady) messengers.getRemote(CLIENT_READY_CHANNEL)).clientReady();
+              notifyServerReady((IServerReady) messengers.getRemote(CLIENT_READY_CHANNEL));
             }
           } finally {
-            gameLoadingWindow.doneWait();
+            ui.hideGameLoading();
           }
         });
+  }
+
+  private void leaveGameThatFailedToStart() {
+    // The loading window is always on top and would cover the dialog that explains the failure.
+    ui.hideGameLoading();
+    game.shutDown();
+    messenger.shutDown();
+    // an ugly hack, we need a better way to get the main frame
+    clientLeftGame.run();
+  }
+
+  /**
+   * Tells the host that this client has loaded the game. A connection lost meanwhile is not an
+   * error here because {@link #messengerInvalid} already tells the user about it.
+   */
+  @VisibleForTesting
+  static void notifyServerReady(final IServerReady serverReady) {
+    try {
+      serverReady.clientReady();
+    } catch (final RuntimeException e) {
+      if (!(e.getCause() instanceof IOException)) {
+        throw e;
+      }
+      log.info("Connection to host lost while starting the game", e);
+    }
   }
 
   public void takePlayer(final String playerName) {
@@ -435,15 +392,12 @@ Check:
     // disconnect.
     // In case for example there are many game windows open, it may not be clear which game
     // disconnected.
-    if (chatPanel != null) {
-      Optional.ofNullable(chatPanel.getChat())
+    if (chatModel != null) {
+      Optional.ofNullable(chatModel.getChat())
           .ifPresent(chat -> chat.sendMessage("*** Was Disconnected ***"));
     }
-    EventThreadJOptionPane.showMessageDialog(
-        ui,
-        "Connection to game host lost.\nPlease save and restart.",
-        "Connection Lost!",
-        JOptionPane.ERROR_MESSAGE);
+    // Only a relay says why, in words for players.
+    ui.showConnectionLost(messenger instanceof WebsocketClientMessenger ? reason.getMessage() : "");
   }
 
   private boolean getIsServerHeadlessTest() {
@@ -454,30 +408,6 @@ Check:
 
   public boolean getIsServerHeadlessCached() {
     return hostIsHeadlessBot;
-  }
-
-  public void setMap(final Component parent) {
-    Preconditions.checkState(SwingUtilities.isEventDispatchThread(), "Should be run on EDT!");
-    ThreadRunner.runInNewThread(
-        () -> {
-          final var action = new SetMapClientAction(parent, getServerStartup());
-          SwingUtilities.invokeLater(action::run);
-        });
-  }
-
-  public void changeGameOptions(final Component parent) {
-    Preconditions.checkState(SwingUtilities.isEventDispatchThread(), "Should be run on EDT!");
-    ThreadRunner.runInNewThread(
-        () -> {
-          final IServerStartupRemote startupRemote = getServerStartup();
-          final byte[] oldBytes = startupRemote.getGameOptions();
-          SwingUtilities.invokeLater(
-              () -> ChangeGameOptionsClientAction.run(parent, oldBytes, startupRemote));
-        });
-  }
-
-  public void executeChangeGameToSaveGameClientAction(final Frame owner) {
-    ChangeGameToSaveGameClientAction.execute(getServerStartup(), owner);
   }
 
   /** Simple data object for which host we are connecting to and with which name. */

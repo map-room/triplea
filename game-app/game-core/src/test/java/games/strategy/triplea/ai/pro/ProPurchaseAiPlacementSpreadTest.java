@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -155,7 +156,7 @@ class ProPurchaseAiPlacementSpreadTest {
       germanyPlace.getPlaceUnits().add(infantry.createTemp(1, german).get(0));
     }
 
-    purchaseAi.redistributeLandPlacementUnits(purchaseTerritories, prioritized);
+    purchaseAi.redistributeLandPlacementUnits(purchaseTerritories, prioritized, Set.of());
 
     // With SPREAD_FACTOR=0 the adjusted score for each territory is simply (n - index), which
     // never decreases. Germany is at index 0 after sorting by strategic value → base score = 3,
@@ -203,7 +204,7 @@ class ProPurchaseAiPlacementSpreadTest {
       germanyPlace.getPlaceUnits().add(infantry.createTemp(1, german).get(0));
     }
 
-    purchaseAi.redistributeLandPlacementUnits(purchaseTerritories, prioritized);
+    purchaseAi.redistributeLandPlacementUnits(purchaseTerritories, prioritized, Set.of());
 
     final long factories = prioritized.stream().filter(pt -> !pt.getPlaceUnits().isEmpty()).count();
     assertThat(factories)
@@ -240,7 +241,7 @@ class ProPurchaseAiPlacementSpreadTest {
     }
 
     purchaseAi.redistributeLandPlacementUnits(
-        purchaseTerritories, new ArrayList<>(List.of(wgPlace, romaniaPlace)));
+        purchaseTerritories, new ArrayList<>(List.of(wgPlace, romaniaPlace)), Set.of());
 
     assertThat(wgPlace.getPlaceUnits().size()).as("Western Germany cap 10").isLessThanOrEqualTo(10);
     assertThat(romaniaPlace.getPlaceUnits().size()).as("Romania cap 10").isLessThanOrEqualTo(10);

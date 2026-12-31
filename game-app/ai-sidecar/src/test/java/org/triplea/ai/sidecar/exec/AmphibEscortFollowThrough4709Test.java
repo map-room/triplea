@@ -53,8 +53,7 @@ class AmphibEscortFollowThrough4709Test {
   @Test
   void warshipsSailToGuardTheTransportThatLandedOnJava() {
     final List<String> lines = new ArrayList<>();
-    final var previous = ProLogUi.getExternalHandler();
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           if (msg.contains("42 Sea Zone")) {
             synchronized (lines) {
@@ -71,7 +70,7 @@ class AmphibEscortFollowThrough4709Test {
                   new NoncombatMoveRequest(japaneseRound2Noncombat(), SEED, "amphib-4709"))
               .moves();
     } finally {
-      ProLogUi.setExternalHandler(previous);
+      ProLogUi.setLogSink(null);
     }
 
     assertThat(moves)

@@ -10,7 +10,6 @@ import games.strategy.engine.framework.startup.ui.PlayerTypes;
 import games.strategy.engine.player.Player;
 import games.strategy.net.LocalNoOpMessenger;
 import games.strategy.net.Messengers;
-import games.strategy.net.websocket.ClientNetworkBridge;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.settings.ClientSetting;
 import java.io.IOException;
@@ -48,15 +47,21 @@ public class GameTestUtils {
   }
 
   public static ServerGame setUpGameWithAis(String xmlName) {
+    return setUpGameWithAis(loadGameData(xmlName));
+  }
+
+  static GameData loadGameData(String xmlName) {
     Path xmlFilePath = Path.of("src", "test", "resources", "map-xmls", xmlName);
     if (!Files.exists(xmlFilePath)) {
       throw new IllegalStateException(
           "Error, expected test file to exist: " + xmlFilePath.toAbsolutePath());
     }
 
-    GameData gameData =
-        GameParser.parse(xmlFilePath, false)
-            .orElseThrow(() -> new RuntimeException("Error parsing file: " + xmlFilePath));
+    return GameParser.parse(xmlFilePath, false)
+        .orElseThrow(() -> new RuntimeException("Error parsing file: " + xmlFilePath));
+  }
+
+  static ServerGame setUpGameWithAis(GameData gameData) {
     Map<String, PlayerTypes.Type> playerTypes = new HashMap<>();
     for (var player : gameData.getPlayerList().getPlayers()) {
       playerTypes.put(player.getName(), PlayerTypes.PRO_AI);
@@ -65,13 +70,7 @@ public class GameTestUtils {
     HeadlessLaunchAction launchAction = new HeadlessLaunchAction(mock(HeadlessGameServer.class));
     Messengers messengers = new Messengers(new LocalNoOpMessenger());
     ServerGame game =
-        new ServerGame(
-            gameData,
-            gamePlayers,
-            new HashMap<>(),
-            messengers,
-            ClientNetworkBridge.NO_OP_SENDER,
-            launchAction);
+        new ServerGame(gameData, gamePlayers, new HashMap<>(), messengers, launchAction);
     game.setDelegateAutosavesEnabled(false);
     // Note: This doesn't actually start the AI players' turns. For that, call game.startGame().
     gameData.getGameLoader().startGame(game, gamePlayers, launchAction, null);

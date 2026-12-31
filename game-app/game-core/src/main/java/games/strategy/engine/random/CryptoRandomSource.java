@@ -9,6 +9,8 @@ import games.strategy.engine.vault.VaultId;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * A random source that generates numbers using a secure algorithm shared between two players. Code
@@ -20,6 +22,8 @@ public class CryptoRandomSource implements IRandomSource {
   // dice are rolled securely between us and her
   private final GamePlayer remotePlayer;
   private final IGame game;
+  // the remote player's check of the last roll
+  private volatile CompletableFuture<Void> verification = CompletableFuture.completedFuture(null);
 
   public CryptoRandomSource(final GamePlayer remotePlayer, final IGame game) {
     this.remotePlayer = remotePlayer;
@@ -62,7 +66,8 @@ public class CryptoRandomSource implements IRandomSource {
    * @param val2 The second source of values.
    * @param max The maximum mixed value, exclusive.
    * @return The mixed values.
-   * @throws IllegalArgumentException If {@code val1} and {@code val2} have different lengths.
+   * @throws IllegalArgumentException If {@code val1} and {@code val2} have different lengths, or
+   *     contain a value outside the range [0, max).
    */
   static int[] mix(final int[] val1, final int[] val2, final int max) {
     if (val1.length != val2.length) {
@@ -71,9 +76,17 @@ public class CryptoRandomSource implements IRandomSource {
 
     final int[] mixedValues = new int[val1.length];
     for (int i = 0; i < val1.length; i++) {
-      mixedValues[i] = (val1[i] + val2[i]) % max;
+      mixedValues[i] = (checkInRange(val1[i], max) + checkInRange(val2[i], max)) % max;
     }
     return mixedValues;
+  }
+
+  private static int checkInRange(final int value, final int max) {
+    if (value < 0 || value >= max) {
+      throw new IllegalArgumentException(
+          "Random number " + value + " is not in the range [0, " + max + ")");
+    }
+    return value;
   }
 
   /**
@@ -91,6 +104,8 @@ public class CryptoRandomSource implements IRandomSource {
     if (count <= 0) {
       throw new IllegalArgumentException("Invalid count: " + count);
     }
+    // the remote player can't start a roll while still checking the last one
+    awaitVerification();
     final Vault vault = game.getVault();
     // generate numbers locally, and put them in the vault
     final int[] localRandom = plainRandom.getRandom(max, count, annotation);
@@ -102,10 +117,22 @@ public class CryptoRandomSource implements IRandomSource {
             game.getMessengers().getRemote(ServerGame.getRemoteRandomName(remotePlayer));
     final int[] remoteNumbers = remote.generate(max, count, annotation, localId);
 
-    // unlock ours, tell the client he can verify
+    // unlock ours, tell the client he can verify. Both sides' numbers are already fixed, so the
+    // roll doesn't have to wait for the answer.
     vault.unlock(localId);
-    remote.verifyNumbers();
+    verification = CompletableFuture.runAsync(remote::verifyNumbers);
     // finally, we join the two together to get the real value
     return mix(localRandom, remoteNumbers, max);
+  }
+
+  private void awaitVerification() {
+    try {
+      verification.join();
+    } catch (final CompletionException e) {
+      if (e.getCause() instanceof RuntimeException cause) {
+        throw cause;
+      }
+      throw e;
+    }
   }
 }

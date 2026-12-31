@@ -3,6 +3,7 @@ package games.strategy.triplea.ui;
 import static games.strategy.triplea.image.UnitImageFactory.ImageKey;
 
 import games.strategy.engine.data.Unit;
+import games.strategy.engine.framework.I18n;
 import games.strategy.triplea.delegate.AbstractUndoableMove;
 import games.strategy.triplea.util.UnitCategory;
 import games.strategy.triplea.util.UnitSeparator;
@@ -140,21 +141,16 @@ public abstract class AbstractUndoableMovesPanel extends JPanel {
     final Box textBox = new Box(BoxLayout.X_AXIS);
     textBox.add(text);
     textBox.add(Box.createHorizontalGlue());
-    final JButton undoButton = new JButton("Undo");
+    final JButton undoButton = new JButton(I18n.text("actions.AbstractUndoableMovesPanel.undo"));
     final int moveIndex = move.getIndex();
     undoButton.addActionListener(
         (e) -> {
           // Record position of scroll bar as percentage.
           scrollBarPreviousValue = scroll.getVerticalScrollBar().getValue();
-          final String error = movePanel.undoMove(moveIndex);
-          if (error == null) {
-            // Disable the button so it can't be clicked again. Note: Undoing will cause a later
-            // setMoves() call on this object, which will re-build the UI for all the moves.
-            undoButton.setEnabled(false);
-            previousVisibleIndex = Math.max(0, moveIndex - 1);
-          } else {
-            previousVisibleIndex = null;
-          }
+          // Undoing calls setMoves(), which rebuilds the UI for all the moves.
+          movePanel.undoMove(
+              moveIndex,
+              undone -> previousVisibleIndex = undone ? Math.max(0, moveIndex - 1) : null);
         });
     setSize(buttonSize, undoButton);
     final JButton viewButton = new JButton(new ViewAction(move));
@@ -175,7 +171,11 @@ public abstract class AbstractUndoableMovesPanel extends JPanel {
     return !moves.isEmpty();
   }
 
-  protected void setSize(final Dimension buttonSize, final JButton cancelButton) {
+  protected void setSize(final Dimension minimumSize, final JButton cancelButton) {
+    // widen the button if its text is longer than the English one
+    final Dimension buttonSize =
+        new Dimension(
+            Math.max(minimumSize.width, cancelButton.getPreferredSize().width), minimumSize.height);
     cancelButton.setMinimumSize(buttonSize);
     cancelButton.setPreferredSize(buttonSize);
     cancelButton.setMaximumSize(buttonSize);
@@ -186,7 +186,7 @@ public abstract class AbstractUndoableMovesPanel extends JPanel {
     private final AbstractUndoableMove move;
 
     ViewAction(final AbstractUndoableMove move) {
-      super("Show");
+      super(I18n.text("actions.AbstractUndoableMovesPanel.show"));
       this.move = move;
     }
 
@@ -201,7 +201,7 @@ public abstract class AbstractUndoableMovesPanel extends JPanel {
   }
 
   protected String getLabelText() {
-    return "Moves:";
+    return I18n.text("actions.AbstractUndoableMovesPanel.moves");
   }
 
   protected abstract void specificViewAction(AbstractUndoableMove move);

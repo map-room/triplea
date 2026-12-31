@@ -23,6 +23,7 @@ import games.strategy.triplea.delegate.power.calculator.CombatValueBuilder;
 import games.strategy.triplea.delegate.power.calculator.PowerStrengthAndRolls;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -354,7 +355,7 @@ public final class ProBattleUtils {
       }
       final int routeLength = optionalRoute.get().numberOfSteps();
       if (routeLength <= enemyDistance) {
-        final double strength = estimateStrength(t, myUnits, enemySeaUnits, false);
+        final double strength = estimateStrength(t, enemySeaUnits, myUnits, false);
         if (strength > strongestEnemyDefenseFleetStrength) {
           strongestEnemyDefenseFleet = enemySeaUnits;
           strongestEnemyDefenseFleetStrength = strength;
@@ -436,5 +437,15 @@ public final class ProBattleUtils {
     }
 
     return hasSuperiority;
+  }
+
+  /** Where {@code player} retreats to from a planned strafe: the site with most of its units. */
+  public static Territory strafeRetreatTerritory(
+      final Collection<Territory> possibleTerritories, final GamePlayer player) {
+    return possibleTerritories.stream()
+        .max(
+            Comparator.comparingInt(
+                t -> t.getUnitCollection().countMatches(Matches.unitIsOwnedBy(player))))
+        .orElseThrow();
   }
 }

@@ -3,8 +3,10 @@ package games.strategy.engine.framework;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.delegate.IDelegate;
+import games.strategy.triplea.settings.ClientSetting;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.EOFException;
@@ -17,6 +19,8 @@ import java.io.Serializable;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipException;
@@ -25,10 +29,16 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.IOUtils;
 import org.jetbrains.annotations.NonNls;
 import org.triplea.config.product.ProductVersionReader;
+import org.triplea.io.IoUtils;
+import org.triplea.java.function.ThrowingConsumer;
 
 /** Responsible for loading saved games, new games from xml, and saving games. */
 @Slf4j
 public final class GameDataManager {
+  /** The last number counts the builds, eg: 2026-12.16.16040. */
+  private static final Pattern RELEASE_VERSION =
+      Pattern.compile("\\d{4}[-.]\\d{2}\\.\\d+\\.(\\d{1,9})");
+
   @NonNls private static final String DELEGATE_START = "<DelegateStart>";
   @NonNls private static final String DELEGATE_DATA_NEXT = "<DelegateData>";
   @NonNls private static final String DELEGATE_LIST_END = "<EndDelegateList>";
@@ -62,32 +72,69 @@ public final class GameDataManager {
    * @return The loaded game data, or an empty optional if an error occurs.
    */
   public static Optional<GameData> loadGame(final InputStream is) {
-    try (GZIPInputStream input = new GZIPInputStream(is)) {
+    try (GZIPInputStream gzip = new GZIPInputStream(is)) {
+      // Both formats are GZIP-wrapped; the first decompressed bytes tell them apart: the text
+      // format starts with an ASCII sentinel, a legacy save with the Java serialization magic.
+      final BufferedInputStream input = new BufferedInputStream(gzip);
+      input.mark(16);
+      final byte[] prefix = new byte[8];
+      final int read = input.readNBytes(prefix, 0, prefix.length);
+      input.reset();
+      if (read == prefix.length && TextGameDataFormat.startsWithSentinel(prefix)) {
+        return Optional.of(TextGameDataReader.load(input));
+      }
       return loadGameUncompressed(input);
     } catch (final EOFException e) {
       log.warn("Bad save game file (corrupted or truncated) try redownloading the save file.", e);
     } catch (final ZipException e) {
-      log.error("Unzipping the file has failed. Check that the correct file was selected.", e);
+      log.warn(
+          "Not a valid TripleA save game: the file is corrupted or is a different kind of file. "
+              + "Check that the correct file was selected.",
+          e);
     } catch (final Exception e) {
       log.error("Error loading game data", e);
     }
     return Optional.empty();
   }
 
-  public static Optional<GameData> loadGameUncompressed(final InputStream is) {
+  public static Optional<GameData> loadGameUncompressed(final InputStream is) throws EOFException {
+    return loadGameUncompressed(is, ProductVersionReader.getCurrentVersion());
+  }
+
+  @VisibleForTesting
+  static Optional<GameData> loadGameUncompressed(final InputStream is, final String ourVersion)
+      throws EOFException {
+    String savedBy = "";
     try (ObjectInputStream input = new ObjectInputStream(is)) {
-      // read Version object (unused)
-      input.readObject();
+      // saves from before June 2026 have a Version object here
+      savedBy = String.valueOf(input.readObject());
       final GameData data = (GameData) input.readObject();
       data.postDeSerialize();
       loadDelegates(input, data);
       data.fixUpNullPlayersInDelegates();
       return Optional.of(data);
+    } catch (final EOFException e) {
+      // The data is cut off, so its version is not what's wrong.
+      throw e;
     } catch (final Exception e) {
+      if (isNewerBuild(savedBy, ourVersion)) {
+        log.info("Could not load a save game made with {}", savedBy, e);
+        UpdateNeededHandler.handle(I18n.text("setup.GameDataManager.savedByNewerVersion", savedBy));
+        return Optional.empty();
+      }
       log.warn(
           "Error loading save game, saved version might not be compatible with current engine.", e);
       return Optional.empty();
     }
+  }
+
+  /** False if either is not a release since June 2026, eg: the 0.0+00000 of a development build. */
+  private static boolean isNewerBuild(final String version, final String ourVersion) {
+    final Matcher theirs = RELEASE_VERSION.matcher(version);
+    final Matcher ours = RELEASE_VERSION.matcher(ourVersion);
+    return theirs.matches()
+        && ours.matches()
+        && Integer.parseInt(theirs.group(1)) > Integer.parseInt(ours.group(1));
   }
 
   private static void loadDelegates(final ObjectInputStream input, final GameData data)
@@ -118,7 +165,8 @@ public final class GameDataManager {
   }
 
   /**
-   * Saves the specified game data to the specified stream.
+   * Saves the game in the binary format, which players on older versions can load too: use this for
+   * a game that is sent to other players, and {@link #saveGameForFile} for a save file.
    *
    * @param out The stream to which the game data will be saved. Note that this stream will be
    *     closed if this method returns successfully.
@@ -128,7 +176,36 @@ public final class GameDataManager {
   public static void saveGame(final OutputStream out, final GameData gameData) throws IOException {
     checkNotNull(out);
     checkNotNull(gameData);
+    // Zip only after the game data is unlocked again: the UI can't draw while it is locked.
+    final byte[] uncompressed =
+        IoUtils.writeToMemory(os -> saveGameUncompressed(os, gameData, Options.forSaveGame()));
+    writeZipped(out, zipped -> zipped.write(uncompressed));
+  }
 
+  /**
+   * Like {@link #saveGame}, but in the experimental text (JSONL) format when the {@code
+   * writeTextSaveFormat} setting is on. {@link #loadGame} detects the format.
+   */
+  public static void saveGameForFile(final OutputStream out, final GameData gameData)
+      throws IOException {
+    if (isTextSaveFormatEnabled()) {
+      saveGameText(out, gameData);
+    } else {
+      saveGame(out, gameData);
+    }
+  }
+
+  /** Like {@link #saveGame}, but always in the experimental text (JSONL) format. */
+  public static void saveGameText(final OutputStream out, final GameData gameData)
+      throws IOException {
+    checkNotNull(out);
+    checkNotNull(gameData);
+    writeZipped(out, zipped -> TextGameDataWriter.save(zipped, gameData));
+  }
+
+  private static void writeZipped(
+      final OutputStream out, final ThrowingConsumer<OutputStream, IOException> writer)
+      throws IOException {
     final Path tempFile =
         Files.createTempFile(
             GameDataManager.class.getSimpleName(), GameDataFileUtils.getExtension());
@@ -137,7 +214,7 @@ public final class GameDataManager {
       try (OutputStream os = Files.newOutputStream(tempFile);
           OutputStream bufferedOutStream = new BufferedOutputStream(os);
           OutputStream zippedOutStream = new GZIPOutputStream(bufferedOutStream)) {
-        saveGameUncompressed(zippedOutStream, gameData, Options.forSaveGame());
+        writer.accept(zippedOutStream);
       }
 
       // now write to sink (ensure sink is closed per method contract)
@@ -147,6 +224,16 @@ public final class GameDataManager {
       }
     } finally {
       Files.delete(tempFile);
+    }
+  }
+
+  private static boolean isTextSaveFormatEnabled() {
+    try {
+      return ClientSetting.writeTextSaveFormat.getSetting();
+    } catch (final IllegalStateException e) {
+      // The client settings framework is not initialized (headless tools, tests); the text format
+      // is an opt-in desktop feature, so fall back to the legacy format rather than fail the save.
+      return false;
     }
   }
 

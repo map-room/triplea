@@ -2,7 +2,8 @@ package games.strategy.engine.framework.startup.ui;
 
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.properties.GameProperties;
-import games.strategy.engine.framework.I18nEngineFramework;
+import games.strategy.engine.data.properties.PropertyEditorFactory;
+import games.strategy.engine.framework.I18n;
 import games.strategy.engine.framework.startup.launcher.local.PlayerCountrySelection;
 import games.strategy.engine.framework.startup.mc.HeadedPlayerTypes;
 import games.strategy.triplea.Constants;
@@ -74,6 +75,7 @@ public class PlayerSelectorRow implements PlayerCountrySelection {
     enabledCheckBox.setEnabled(playersThatMayBeDisabled.contains(playerName));
 
     this.playerTypes = new JComboBox<>(this.playerTypesProvider.getAvailablePlayerLabels());
+    this.playerTypes.setRenderer(new PlayerTypeLabelRenderer());
     String previousSelection = reloadSelections.get(playerName);
     if (previousSelection.equalsIgnoreCase(PlayerTypes.PLAYER_TYPE_DEFAULT_LABEL)) {
       previousSelection = HeadedPlayerTypes.HUMAN_PLAYER.getLabel();
@@ -89,8 +91,7 @@ public class PlayerSelectorRow implements PlayerCountrySelection {
       final String alliancesLabelText = playerAlliances.toString();
       alliances = new JButton(alliancesLabelText);
       alliances.setToolTipText(
-          I18nEngineFramework.get()
-              .getText("startup.PlayerSelectorRow.btn.Alliances.Tltp", alliancesLabelText));
+          I18n.text("startup.PlayerSelectorRow.btn.Alliances.Tltp", alliancesLabelText));
       alliances.addActionListener(
           e ->
               playerRows.stream()
@@ -102,13 +103,15 @@ public class PlayerSelectorRow implements PlayerCountrySelection {
     }
 
     incomePercentage =
-        gameProperties
-            .getPlayerPropertyOrThrow(Constants.getPropertyNameIncomePercentageFor(player))
-            .getEditorComponent();
+        PropertyEditorFactory.newEditorComponent(
+            gameProperties.getPlayerPropertyOrThrow(
+                Constants.getPropertyNameIncomePercentageFor(player)));
     incomePercentageLabel = new JLabel("%");
 
-    puIncomeBonus = gameProperties.ensurePropertyPuIncomeBonusFor(player).getEditorComponent();
-    puIncomeBonusLabel = new JLabel("PUs");
+    puIncomeBonus =
+        PropertyEditorFactory.newEditorComponent(
+            gameProperties.ensurePropertyPuIncomeBonusFor(player));
+    puIncomeBonusLabel = new JLabel(I18n.text("startup.PlayerSelectorRow.puIncomeBonus.Lbl"));
 
     setWidgetActivation();
   }

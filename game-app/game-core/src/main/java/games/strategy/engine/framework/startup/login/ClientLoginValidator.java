@@ -4,6 +4,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import games.strategy.net.ILoginValidator;
 import games.strategy.net.IServerMessenger;
+import games.strategy.net.NetworkVersion;
+import games.strategy.triplea.UrlConstants;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
 import java.util.Map;
@@ -26,12 +28,27 @@ public final class ClientLoginValidator implements ILoginValidator {
 
   private final IServerMessenger serverMessenger;
   @Nullable private String password;
+  private final Runnable wrongPasswordDelay;
 
   @Builder
   public ClientLoginValidator(
       @Nonnull IServerMessenger serverMessenger, @Nullable String password) {
+    this(serverMessenger, password, ClientLoginValidator::sleepTwoSecondsOnAverage);
+  }
+
+  @VisibleForTesting
+  ClientLoginValidator(
+      final IServerMessenger serverMessenger,
+      final @Nullable String password,
+      final Runnable wrongPasswordDelay) {
     this.serverMessenger = serverMessenger;
     this.password = password;
+    this.wrongPasswordDelay = wrongPasswordDelay;
+  }
+
+  /** Slows down guessing the password by flooding the host with logins. */
+  private static void sleepTwoSecondsOnAverage() {
+    Interruptibles.sleep((long) (4000 * Math.random()));
   }
 
   @VisibleForTesting
@@ -39,6 +56,14 @@ public final class ClientLoginValidator implements ILoginValidator {
     String NO_ERROR = null;
     String INVALID_PASSWORD = "Invalid password";
     String UNABLE_TO_OBTAIN_MAC = "Unable to obtain mac address";
+    String CLIENT_IS_OUTDATED =
+"""
+This game is hosted with a newer version of TripleA.
+Update TripleA to join it.
+"""
+            + UrlConstants.DOWNLOAD_WEBSITE;
+    String HOST_IS_OUTDATED =
+        "The host has an older version of TripleA. Ask them to update it, then join again.";
     String YOU_HAVE_BEEN_BANNED = "The host has banned you from this game";
   }
 
@@ -52,6 +77,7 @@ public final class ClientLoginValidator implements ILoginValidator {
   @Override
   public Map<String, String> getChallengeProperties(final String username) {
     final Map<String, String> challenge = new HashMap<>();
+    NetworkVersion.addTo(challenge);
 
     if (!Strings.isNullOrEmpty(password)) {
       challenge.put(PASSWORD_REQUIRED_PROPERTY, Boolean.TRUE.toString());
@@ -81,13 +107,18 @@ public final class ClientLoginValidator implements ILoginValidator {
       return ErrorMessages.UNABLE_TO_OBTAIN_MAC;
     }
 
+    final int clientVersion = NetworkVersion.readFrom(propertiesReadFromClient);
+    if (clientVersion != NetworkVersion.CURRENT) {
+      return clientVersion < NetworkVersion.CURRENT
+          ? ErrorMessages.CLIENT_IS_OUTDATED
+          : ErrorMessages.HOST_IS_OUTDATED;
+    }
+
     if (Boolean.TRUE.toString().equals(propertiesSentToClient.get(PASSWORD_REQUIRED_PROPERTY))) {
       final String errorMessage =
           authenticate(propertiesSentToClient, propertiesReadFromClient, password);
       if (!Objects.equals(errorMessage, ErrorMessages.NO_ERROR)) {
-        // sleep on average 2 seconds
-        // try to prevent flooding to guess the password
-        Interruptibles.sleep((long) (4000 * Math.random()));
+        wrongPasswordDelay.run();
         return errorMessage;
       }
     }

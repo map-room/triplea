@@ -86,6 +86,8 @@ class ScenarioFromLiteralsTest {
             defenders,
             new Force(Map.of()),
             new Dependents(Map.of()),
+            Map.of(),
+            Map.of(),
             RulesProfile.standard(),
             List.of(
                 new SupportRule(
@@ -106,6 +108,7 @@ class ScenarioFromLiteralsTest {
             false,
             6,
             false,
+            -1,
             new ReferenceRetreatPolicy(-1, -1, false),
             new ReferenceRetreatPolicy(-1, -1, false),
             new OolCasualtyOrder(List.of()),

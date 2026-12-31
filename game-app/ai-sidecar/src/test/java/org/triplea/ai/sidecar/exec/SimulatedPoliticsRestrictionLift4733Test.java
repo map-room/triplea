@@ -89,8 +89,7 @@ class SimulatedPoliticsRestrictionLift4733Test {
           public void close() {}
         };
     lifterLog.addHandler(capture);
-    final var previous = ProLogUi.getExternalHandler();
-    ProLogUi.setExternalHandler(
+    ProLogUi.setLogSink(
         msg -> {
           if (msg.contains(REFUSAL)) {
             synchronized (refusals) {
@@ -105,7 +104,7 @@ class SimulatedPoliticsRestrictionLift4733Test {
               new PurchaseRequest(japaneseRound1Purchase(), seed, "restr-4733", "hard-beta"));
     } finally {
       lifterLog.removeHandler(capture);
-      ProLogUi.setExternalHandler(previous);
+      ProLogUi.setLogSink(null);
     }
   }
 

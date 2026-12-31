@@ -1,6 +1,7 @@
 package games.strategy.engine.message;
 
 import games.strategy.net.INode;
+import java.util.function.Predicate;
 
 /**
  * A simple way to multicast method calls over several machines and possibly several objects on each
@@ -58,6 +59,21 @@ public interface IChannelMessenger {
 
   /** unregister a subscriber to a channel. */
   void unregisterChannelSubscriber(Object implementor, RemoteName channelName);
+
+  /**
+   * Keeps every later broadcast on the channel for the node, and sends them all, in order, once the
+   * node subscribes. Only the server node can do this.
+   */
+  void holdBroadcasts(RemoteName channelName, INode node);
+
+  /** Discards the broadcasts held for the node, if it has not subscribed by now. */
+  void discardHeldBroadcasts(RemoteName channelName, INode node);
+
+  /**
+   * Drops every broadcast on the channel that comes from a matching node. Only the server node can
+   * do this.
+   */
+  void dropBroadcasts(RemoteName channelName, Predicate<INode> sender);
 
   INode getLocalNode();
 }

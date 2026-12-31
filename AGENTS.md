@@ -26,7 +26,7 @@ Each module's dependencies are in its `build.gradle.kts`.
 game-app/game-headed ──→ game-core, ai, domain-data, map-data, lobby-client, lib/feign-common, lib/java-extras, lib/swing-lib, lib/websocket-client
 game-app/game-headless ─→ game-core, ai, domain-data, lobby-client, lib/java-extras
 game-app/ai ───────────→ game-core, lib/java-extras
-game-app/game-core ────→ domain-data, map-data, game-relay-server, lobby-client, lib/java-extras, lib/swing-lib, lib/websocket-client, lib/xml-reader
+game-app/game-core ────→ domain-data, map-data, game-relay-server, lobby-client, lib/java-extras, lib/websocket-client, lib/xml-reader
 game-app/game-relay-server → lib/websocket-client, lib/websocket-server
 http-clients/lobby-client → domain-data, lib/feign-common, lib/java-extras, lib/websocket-client
 ```
@@ -86,6 +86,11 @@ http-clients/lobby-client → domain-data, lib/feign-common, lib/java-extras, li
 - Refer to objects by interfaces (e.g., `Collection<>` not `ArrayList<>`)
 - TODO comments must include a tracking token (e.g., `TODO: Issue#1234`)
 
+## Design
+
+Read [Code design](docs/development/code-conventions/code-design.md) before you write or restructure
+Java code.
+
 ## Testing
 
 - JUnit 5 with AssertJ `assertThat` assertions (the standard for all tests)
@@ -114,7 +119,9 @@ The engine is built around these core abstractions (see `docs/development/engine
 - **Save-game compatibility**: Do NOT rename or delete private fields of classes extending `GameDataComponent`, and do
   NOT change their packages. Game saves use Java serialization.
 - **Network compatibility**: Methods annotated `@RemoteActionCode` (in remote delegate interfaces like
-  `IBattleDelegate`, `IMoveDelegate`, etc.) are invoked over the network. Their API signatures must not change.
+  `IBattleDelegate`, `IMoveDelegate`, etc.) are invoked over the network. Their API signatures must not change, unless
+  `NetworkVersion.CURRENT` is increased, which keeps players on different versions from joining each other. Games over
+  the websocket relay don't check it yet.
 - **Map XML compatibility**: Maps are community content. Changes to XML parsing or attachments must keep existing map
   XMLs loading and behaving the same (see "Compatibility Breakers" in `.github/CONTRIBUTING.md`).
 

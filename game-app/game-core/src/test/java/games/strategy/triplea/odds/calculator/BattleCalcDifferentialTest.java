@@ -5,6 +5,7 @@ import static games.strategy.triplea.delegate.GameDataTestUtil.americans;
 import static games.strategy.triplea.delegate.GameDataTestUtil.armour;
 import static games.strategy.triplea.delegate.GameDataTestUtil.artillery;
 import static games.strategy.triplea.delegate.GameDataTestUtil.battleship;
+import static games.strategy.triplea.delegate.GameDataTestUtil.bomber;
 import static games.strategy.triplea.delegate.GameDataTestUtil.carrier;
 import static games.strategy.triplea.delegate.GameDataTestUtil.destroyer;
 import static games.strategy.triplea.delegate.GameDataTestUtil.fighter;
@@ -15,6 +16,8 @@ import static games.strategy.triplea.delegate.GameDataTestUtil.russians;
 import static games.strategy.triplea.delegate.GameDataTestUtil.submarine;
 import static games.strategy.triplea.delegate.GameDataTestUtil.territory;
 import static games.strategy.triplea.delegate.GameDataTestUtil.transport;
+import static games.strategy.triplea.odds.calculator.BattleCalcAgreement.assertIdenticalSurvivorsUnderAlwaysHits;
+import static games.strategy.triplea.odds.calculator.BattleCalcAgreement.countByType;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
 
@@ -23,6 +26,7 @@ import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.UnitType;
+import games.strategy.engine.data.changefactory.ChangeFactory;
 import games.strategy.engine.data.gameparser.GameParseException;
 import games.strategy.engine.data.properties.BooleanProperty;
 import games.strategy.engine.data.properties.IEditableProperty;
@@ -30,24 +34,24 @@ import games.strategy.engine.random.PlainRandomSource;
 import games.strategy.engine.random.ScriptedRandomSource;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.attachments.UnitSupportAttachment;
+import games.strategy.triplea.delegate.TechAdvance;
 import games.strategy.triplea.delegate.TerritoryEffectHelper;
 import games.strategy.triplea.odds.calculator.adapter.EngineRandomSource;
 import games.strategy.triplea.odds.calculator.adapter.GameDataBattleAdapter;
 import games.strategy.triplea.odds.calculator.context.model.BattleOptions;
 import games.strategy.triplea.odds.calculator.context.model.BattleResult;
 import games.strategy.triplea.odds.calculator.context.model.BattleScenario;
-import games.strategy.triplea.odds.calculator.context.model.Force;
 import games.strategy.triplea.odds.calculator.context.reference.ReferenceBattleSimulator;
 import games.strategy.triplea.settings.AbstractClientSettingTestCase;
 import games.strategy.triplea.xml.TestMapGameData;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.triplea.util.Tuple;
 
 /**
  * The differential harness (design §9, the permanent CI gate) — the acceptance bar that keeps the
@@ -138,6 +142,40 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
   }
 
   /**
+   * Maps such as Civil War stop a battle after a fixed number of rounds and call it a draw. Under
+   * low luck one round leaves both sides standing, where a fight to the end would not.
+   */
+  @Test
+  void landBattleStopsAtTheMapsRoundLimit() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    makeGameLowLuck(gameData);
+    gameData.getProperties().set(Constants.LAND_BATTLE_ROUNDS, 1);
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantry(gameData).create(6, russians(gameData)),
+        infantry(gameData).create(6, germans(gameData)));
+  }
+
+  @Test
+  void seaBattleStopsAtTheMapsRoundLimit() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    makeGameLowLuck(gameData);
+    gameData.getProperties().set(Constants.SEA_BATTLE_ROUNDS, 2);
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        americans(gameData),
+        germans(gameData),
+        territory("1 Sea Zone", gameData),
+        destroyer(gameData).create(6, americans(gameData)),
+        destroyer(gameData).create(6, germans(gameData)));
+  }
+
+  /**
    * Support fidelity in the one regime where a strength bonus is observable: low luck plus {@code
    * alwaysHits}. Normal all-hit dice saturate strength (everything hits), but low luck derives its
    * guaranteed hits from summed power, so artillery support raising {@code floor(power /
@@ -162,6 +200,127 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
         germany,
         attacking,
         infantry(gameData).create(3, germans(gameData)));
+  }
+
+  /**
+   * Infrastructure that fights, eg: a fort, rolls in main combat but is never a casualty of it. The
+   * defending artillery is made that fort, weaker than the infantry so the default casualty order
+   * would lose it first.
+   */
+  @Test
+  void hitsPassOverInfrastructureThatFights() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    artillery(gameData).getUnitAttachment().setIsInfrastructure(true).setDefense(1);
+    final Collection<Unit> defending = infantry(gameData).create(2, germans(gameData));
+    defending.addAll(artillery(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantry(gameData).create(2, russians(gameData)),
+        defending);
+  }
+
+  /**
+   * A cannon that attacks beside infantry, eg: in House of Habsburg, takes no hit but is lost with
+   * the attack once the infantry is dead.
+   */
+  @Test
+  void attackingInfrastructureIsLostWithTheBattle() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantryAndInfrastructureArtillery(gameData, 1),
+        infantry(gameData).create(3, germans(gameData)));
+  }
+
+  @Test
+  void attackingInfrastructureIsLostWhenBothSidesDie() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantryAndInfrastructureArtillery(gameData, 1),
+        infantry(gameData).create(2, germans(gameData)));
+  }
+
+  @Test
+  void attackingInfrastructureAloneIsLostWithoutABattle() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantryAndInfrastructureArtillery(gameData, 0),
+        infantry(gameData).create(1, germans(gameData)));
+  }
+
+  /** The planes alone would leave the factory to the defender. */
+  @Test
+  void planesWithInfrastructureThatFightsCaptureTheFactory() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    final Collection<Unit> attacking = infantryAndInfrastructureArtillery(gameData, 0);
+    attacking.addAll(fighter(gameData).create(2, russians(gameData)));
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(units(gameData, Constants.UNIT_TYPE_FACTORY, 1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        defending);
+  }
+
+  /** Each side scores two low-luck hits at most, so there is something left to retreat. */
+  @Test
+  void attackingInfrastructureThatRetreatsSurvives() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    makeGameLowLuck(gameData);
+    final BattleOptions retreatAfterOneRound =
+        new BattleOptions(false, List.of(), List.of(), 1, -1, false, false);
+
+    final BattleResult result =
+        new ReferenceBattleSimulator()
+            .simulate(
+                new GameDataBattleAdapter()
+                    .toScenario(
+                        russians(gameData),
+                        germans(gameData),
+                        territory("Germany", gameData),
+                        infantryAndInfrastructureArtillery(gameData, 6),
+                        infantry(gameData).create(3, germans(gameData)),
+                        List.of(),
+                        List.of(),
+                        retreatAfterOneRound),
+                1,
+                new EngineRandomSource(ScriptedRandomSource.alwaysHits()))
+            .results()
+            .get(0);
+
+    assertThat(countByType(result.attackerSurvivors())).containsEntry("artillery", 1);
+    assertThat(countByType(result.defenderSurvivors())).containsOnlyKeys("infantry");
+  }
+
+  /** The Russian infantry and one artillery, which is made infrastructure that still fights. */
+  private static Collection<Unit> infantryAndInfrastructureArtillery(
+      final GameData gameData, final int infantry) {
+    artillery(gameData).getUnitAttachment().setIsInfrastructure(true);
+    final Collection<Unit> units = infantry(gameData).create(infantry, russians(gameData));
+    units.addAll(artillery(gameData).create(1, russians(gameData)));
+    return units;
   }
 
   /**
@@ -194,6 +353,179 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
         germany,
         armour(gameData).create(4, russians(gameData)),
         infantry(gameData).create(3, germans(gameData)));
+  }
+
+  /**
+   * With "Choose AA Casualties" on, as Global 1940 has it, AA hits take the weakest planes instead
+   * of random ones. The bombers come last so that a random pick, all zeros here, reaches them.
+   */
+  @Test
+  void chosenAaCasualtiesAreTheWeakestPlanes() {
+    final GameData gameData = TestMapGameData.GLOBAL1940.getGameData();
+    // The Russians are not at war with Germany yet, and AA fires only at enemies.
+    final GamePlayer british = player(gameData, "British");
+    final Collection<Unit> attacking = infantry(gameData).create(1, british);
+    attacking.addAll(fighter(gameData).create(2, british));
+    attacking.addAll(bomber(gameData).create(2, british));
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData, british, germans(gameData), territory("Germany", gameData), attacking, defending);
+  }
+
+  /**
+   * An AA hit destroys a fighter with two hit points, unless the gun is {@code damageableAA}. Only
+   * damaged, it would outlive the infantry in main combat.
+   */
+  @Test
+  void anAaHitKillsAMultiHitPlaneOutright() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    final Collection<Unit> attacking = infantry(gameData).create(2, russians(gameData));
+    attacking.addAll(fighter(gameData).create(1, russians(gameData)));
+    final Collection<Unit> defending = infantry(gameData).create(2, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        defending);
+  }
+
+  @Test
+  void aChosenAaHitKillsAMultiHitPlaneOutright() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    setBooleanProperty(gameData, Constants.CHOOSE_AA, true);
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    final Collection<Unit> attacking = fighter(gameData).create(1, russians(gameData));
+    attacking.addAll(bomber(gameData).create(1, russians(gameData)));
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        defending);
+  }
+
+  /**
+   * Each hit point is a target of its own for {@code damageableAA}, so with all zeros drawn two of
+   * the three hits take the first fighter down.
+   */
+  @Test
+  void damageableAaHitsTakeSingleHitPoints() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    aaGun(gameData).getUnitAttachment().setDamageableAa(true);
+    infantry(gameData).getUnitAttachment().setDefense(0);
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        fighter(gameData).create(3, russians(gameData)),
+        defending);
+  }
+
+  /** The two hits go to the fighter as a whole, not to the bomber, whose loss would cost more. */
+  @Test
+  void chosenDamageableAaHitsTakeSingleHitPoints() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    setBooleanProperty(gameData, Constants.CHOOSE_AA, true);
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    aaGun(gameData).getUnitAttachment().setDamageableAa(true);
+    infantry(gameData).getUnitAttachment().setDefense(0);
+    final Collection<Unit> attacking = fighter(gameData).create(1, russians(gameData));
+    attacking.addAll(bomber(gameData).create(1, russians(gameData)));
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        defending);
+  }
+
+  /**
+   * Guns of another {@code typeAA} fire on their own. The damageable artillery only damages a
+   * fighter; the ordinary gun then destroys one. As one group, they would destroy both.
+   */
+  @Test
+  void aaGunsOfDifferentKindsFireSeparately() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    infantry(gameData).getUnitAttachment().setDefense(0);
+    aaGun(gameData).getUnitAttachment().setMaxAaAttacks(1);
+    final var flak = artillery(gameData).getUnitAttachment();
+    flak.setIsAaForCombatOnly(true).setAttackAa(1).setMaxAaAttacks(1).setDefense(0);
+    flak.setTypeAa("A first");
+    flak.setDamageableAa(true);
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(artillery(gameData).create(1, germans(gameData)));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        fighter(gameData).create(2, russians(gameData)),
+        defending);
+  }
+
+  /** Two kinds of gun roll a die each at a lone fighter, enough to shoot down both hit points. */
+  @Test
+  void eachKindOfAaGunHasItsOwnDice() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    fighter(gameData).getUnitAttachment().setHitPoints(2);
+    aaGun(gameData).getUnitAttachment().setDamageableAa(true);
+    infantry(gameData).getUnitAttachment().setDefense(0);
+    final var flak = artillery(gameData).getUnitAttachment();
+    flak.setIsAaForCombatOnly(true).setAttackAa(1).setMaxAaAttacks(1).setDefense(0);
+    flak.setTypeAa("A first");
+    flak.setDamageableAa(true);
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(artillery(gameData).create(1, germans(gameData)));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        fighter(gameData).create(1, russians(gameData)),
+        defending);
+  }
+
+  /** "Low Luck for AntiAircraft" makes AA fire low luck while the rest of the battle rolls dice. */
+  @Test
+  void aaFireIsLowLuckWhenOnlyAaIsSetTo() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    setBooleanProperty(gameData, Constants.LL_AA_ONLY, true);
+    final Collection<Unit> attacking = fighter(gameData).create(6, russians(gameData));
+    final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+    defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        defending);
   }
 
   /**
@@ -231,6 +563,102 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
   }
 
   /**
+   * Suicide units, eg: gas or a V2 rocket, fire once and are gone, and no enemy hit is spent on
+   * them. The other attackers win the battle or take the return fire.
+   */
+  @Test
+  void attackingSuicideUnitsFireOnceAndAreGone() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    armour(gameData).getUnitAttachment().setIsSuicideOnAttack(true);
+    final Collection<Unit> attacking = infantry(gameData).create(4, russians(gameData));
+    attacking.addAll(armour(gameData).create(2, russians(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        attacking,
+        infantry(gameData).create(3, germans(gameData)));
+  }
+
+  @Test
+  void defendingSuicideUnitsFireOnceAndAreGone() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    artillery(gameData).getUnitAttachment().setIsSuicideOnDefense(true);
+    final Collection<Unit> defending = infantry(gameData).create(2, germans(gameData));
+    defending.addAll(artillery(gameData).create(2, germans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        russians(gameData),
+        germans(gameData),
+        territory("Germany", gameData),
+        infantry(gameData).create(3, russians(gameData)),
+        defending);
+  }
+
+  /** A first-strike suicide unit, eg: a midget submarine, is gone before main combat. */
+  @Test
+  void firstStrikeSuicideUnitsAreGoneBeforeMainCombat() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    submarine(gameData).getUnitAttachment().setIsSuicideOnAttack(true);
+    final Collection<Unit> attacking = submarine(gameData).create(2, americans(gameData));
+    attacking.addAll(battleship(gameData).create(1, americans(gameData)));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        americans(gameData),
+        germans(gameData),
+        territory("1 Sea Zone", gameData),
+        attacking,
+        carrier(gameData).create(4, germans(gameData)));
+  }
+
+  /** A suicide land unit, eg: a Fallen Empire hellrider, takes no part in a sea battle. */
+  @Test
+  void suicideUnitsCarriedAtSeaSurvive() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    infantry(gameData).getUnitAttachment().setIsSuicideOnAttack(true);
+    // The defender hits nothing, so only the suicide rule could cost the attacker a unit.
+    destroyer(gameData).getUnitAttachment().setDefense(0);
+    final List<Unit> transports = transport(gameData).create(1, americans(gameData));
+    final Collection<Unit> cargo = infantry(gameData).create(2, americans(gameData));
+    cargo.forEach(unit -> unit.setTransportedBy(transports.get(0)));
+    final Collection<Unit> attacking = destroyer(gameData).create(2, americans(gameData));
+    attacking.addAll(transports);
+    attacking.addAll(cargo);
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        americans(gameData),
+        germans(gameData),
+        territory("1 Sea Zone", gameData),
+        attacking,
+        destroyer(gameData).create(1, germans(gameData)));
+  }
+
+  @Test
+  void aSuicideTransportTakesItsCargoWithIt() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    transport(gameData).getUnitAttachment().setIsSuicideOnAttack(true);
+    final List<Unit> transports = transport(gameData).create(1, americans(gameData));
+    final Collection<Unit> cargo = infantry(gameData).create(2, americans(gameData));
+    cargo.forEach(unit -> unit.setTransportedBy(transports.get(0)));
+    final Collection<Unit> attacking = destroyer(gameData).create(2, americans(gameData));
+    attacking.addAll(transports);
+    attacking.addAll(cargo);
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        americans(gameData),
+        germans(gameData),
+        territory("1 Sea Zone", gameData),
+        attacking,
+        transport(gameData).create(1, germans(gameData)));
+  }
+
+  /**
    * §5.7 probe — support-adjusted casualty ordering. The engine ranks casualties by
    * support-adjusted power ({@code CasualtyOrderOfLosses}): a heavily supported infantry outranks
    * an armour, so the engine sheds the armour first, whereas the bounded calc ranks by base attack
@@ -259,6 +687,65 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
         germany,
         attacking,
         infantry(gameData).create(1, germans(gameData)));
+  }
+
+  /** Marines that land from the sea attack with their bonus. */
+  @Test
+  void marinesAttackStrongerWhenAmphibious() {
+    final GameData gameData = TestMapGameData.GLOBAL1940.getGameData();
+    makeGameLowLuck(gameData);
+    final GamePlayer americans = player(gameData, "Americans");
+    final Collection<Unit> marines = units(gameData, "marine", 6, americans);
+    marines.forEach(marine -> marine.setWasAmphibious(true));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        americans,
+        germans(gameData),
+        territory("Germany", gameData),
+        marines,
+        infantry(gameData).create(4, germans(gameData)));
+  }
+
+  /** Six British fighters with Jet Power score 5 low-luck hits in Russia's defense, not 4. */
+  @Test
+  void alliedDefendersFightWithTheirOwnTech() {
+    final GameData gameData = TestMapGameData.REVISED.getGameData();
+    makeGameLowLuck(gameData);
+    final GamePlayer british = player(gameData, "British");
+    gameData.performChange(
+        ChangeFactory.attachmentPropertyChange(
+            british.getTechAttachment(), true, TechAdvance.TECH_PROPERTY_JET_POWER));
+    final Collection<Unit> defending = infantry(gameData).create(1, russians(gameData));
+    defending.addAll(fighter(gameData).create(6, british));
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        germans(gameData),
+        russians(gameData),
+        territory("Russia", gameData),
+        armour(gameData).create(20, germans(gameData)),
+        defending);
+  }
+
+  /** In Pacific, everyone Japan attacks in the first round defends at 1. */
+  @Test
+  void aDominatingFirstRoundAttackerFacesDefendersAtOne() {
+    final GameData gameData = TestMapGameData.PACIFIC_INCOMPLETE.getGameData();
+    makeGameLowLuck(gameData);
+    final GamePlayer japanese = player(gameData, "Japanese");
+    final GamePlayer americans = player(gameData, "Americans");
+    while (!japanese.equals(gameData.getSequence().getStep().getPlayerId())) {
+      gameData.getSequence().next();
+    }
+
+    assertIdenticalSurvivorsUnderAlwaysHits(
+        gameData,
+        japanese,
+        americans,
+        territory("Hong Kong", gameData),
+        infantry(gameData).create(12, japanese),
+        infantry(gameData).create(6, americans));
   }
 
   /**
@@ -643,12 +1130,12 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
 
     /**
      * The restriction composed with the eligibility-overflow cargo cascade: two subs put two hits
-     * on a destroyer plus two transports, all cargo loaded on the first transport. The escort
-     * saturates the first hit; the second overflows onto a transport, and when that transport dies
-     * its {@code IS_DEPENDENT} cargo must cascade off with it while the surviving transport is left
-     * — restricted {@code {transport=1}} versus the unrestricted counterfactual that kills the two
-     * cheaper transports and spares the destroyer ({@code {destroyer=1}}). Pins that overflow onto
-     * a transport still cascades its cargo and that cargo never itself soaks the restriction; red
+     * on a destroyer plus two transports with an infantry each. The escort saturates the first hit;
+     * the second overflows onto a transport, and when that transport dies its {@code IS_DEPENDENT}
+     * cargo must cascade off with it while the other transport keeps its own — restricted {@code
+     * {transport=1, infantry=1}} versus the unrestricted counterfactual that kills the two cheaper
+     * transports and spares the destroyer ({@code {destroyer=1}}). Pins that overflow onto a
+     * transport still cascades its cargo and that cargo never itself soaks the restriction; red
      * until the restriction is wired, green with it.
      */
     @Test
@@ -658,13 +1145,9 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
       final Territory seaZone = territory("1 Sea Zone", gameData);
 
       final List<Unit> transportUnit = transport(gameData).create(2, germans(gameData));
-      final Collection<Unit> cargo = infantry(gameData).create(2, germans(gameData));
-      // Green is fixture-dependent: all cargo rides transportUnit[0], the transport the engine's
-      // limitTransportsToSelect().limit(1) picks first, so its cargo cascades on both paths.
-      // Loading transportUnit[1] instead would diverge — the adapter pools cargo per side while the
-      // engine links it per unit (the §E.1 v1 gap), so the pooled cascade would sink the wrong
-      // transport's cargo.
-      cargo.forEach(unit -> unit.setTransportedBy(transportUnit.get(0)));
+      final List<Unit> cargo = infantry(gameData).create(2, germans(gameData));
+      cargo.get(0).setTransportedBy(transportUnit.get(0));
+      cargo.get(1).setTransportedBy(transportUnit.get(1));
       final Collection<Unit> defenders = new ArrayList<>(transportUnit);
       defenders.addAll(cargo);
       defenders.addAll(destroyer(gameData).create(1, germans(gameData)));
@@ -1022,6 +1505,90 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
   }
 
   /**
+   * Units whose anti-air fire is only part of what they do. Every TWW fighter carries combat AA
+   * against rockets, and the Global 1940 AA gun is a unit that can be lost, with no defense.
+   */
+  @Nested
+  class AaBesideMainCombat {
+
+    @Test
+    void twwFightersFightInMainCombat() {
+      final GameData gameData = TestMapGameData.TWW.getGameData();
+      final GamePlayer germany = player(gameData, "Germany");
+      final GamePlayer britain = player(gameData, "Britain");
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          germany,
+          britain,
+          territory("Central Britain", gameData),
+          units(gameData, "germanFighter", 3, germany),
+          units(gameData, "britishInfantry", 2, britain));
+    }
+
+    /** The AA of a TWW fighter does not reach other fighters, so both sides fire once and die. */
+    @Test
+    void twwFightersDoNotFireAaAtFighters() {
+      final GameData gameData = TestMapGameData.TWW.getGameData();
+      final GamePlayer germany = player(gameData, "Germany");
+      final GamePlayer britain = player(gameData, "Britain");
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          germany,
+          britain,
+          territory("Central Britain", gameData),
+          units(gameData, "germanFighter", 2, germany),
+          units(gameData, "britishFighter", 2, britain));
+    }
+
+    /**
+     * The artillery fires first and only at the fighter, whose second hit point the AA gun then
+     * takes. Both are {@code damageableAA}, so one hit does not kill the fighter.
+     */
+    @Test
+    void aPlaneDamagedByOneAaGroupIsATargetOfTheNext() {
+      final GameData gameData = TestMapGameData.REVISED.getGameData();
+      fighter(gameData).getUnitAttachment().setHitPoints(2);
+      aaGun(gameData).getUnitAttachment().setDamageableAa(true);
+      final var flak = artillery(gameData).getUnitAttachment();
+      flak.setIsAaForCombatOnly(true).setAttackAa(1).setMaxAaAttacks(1);
+      flak.setTargetsAa(Set.of(fighter(gameData)));
+      flak.setTypeAa("A first");
+      flak.setDamageableAa(true);
+      final Collection<Unit> attacking = fighter(gameData).create(1, russians(gameData));
+      attacking.addAll(bomber(gameData).create(1, russians(gameData)));
+      final Collection<Unit> defending = infantry(gameData).create(1, germans(gameData));
+      defending.addAll(artillery(gameData).create(1, germans(gameData)));
+      defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians(gameData),
+          germans(gameData),
+          territory("Germany", gameData),
+          attacking,
+          defending);
+    }
+
+    /** One hit on two infantry and a gun: the gun adds nothing to main combat, so it goes first. */
+    @Test
+    void anAaGunWithoutDefenseIsLostBeforeInfantry() {
+      final GameData gameData = TestMapGameData.GLOBAL1940.getGameData();
+      final Collection<Unit> defending = infantry(gameData).create(2, germans(gameData));
+      defending.addAll(aaGun(gameData).create(1, germans(gameData)));
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians(gameData),
+          germans(gameData),
+          territory("Germany", gameData),
+          infantry(gameData).create(1, russians(gameData)),
+          defending);
+    }
+  }
+
+  /**
    * Submarine first strike and evade on TWW, whose units bundle first strike, {@code canEvade}, and
    * {@code canNotBeTargetedBy} on the same hull (REVISED/WW2V3 sub fights already match, see {@code
    * ReshapingMatrix}). These engagements match once the adapter stops baking a TWW combat-AA
@@ -1096,6 +1663,186 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
     }
   }
 
+  /**
+   * Units that change into another unit when killed, eg: the "Fate" of 11 Rings of Power, which
+   * turns into "Wild-Things". The rules are put on REVISED units, as no bundled map has any.
+   */
+  @Nested
+  class ChangesWhenKilled {
+    private final GameData gameData = TestMapGameData.REVISED.getGameData();
+    private final GamePlayer russians = russians(gameData);
+    private final GamePlayer germans = germans(gameData);
+    private final Territory germany = territory("Germany", gameData);
+    private final Territory seaZone = territory("1 Sea Zone", gameData);
+
+    @Test
+    void theNewUnitFightsFromTheNextRoundOn() throws Exception {
+      changesWhenKilled(infantry(gameData), armour(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians,
+          germans,
+          germany,
+          fighter(gameData).create(5, russians),
+          infantry(gameData).create(2, germans));
+    }
+
+    @Test
+    void anAttackerChangesToo() throws Exception {
+      changesWhenKilled(infantry(gameData), armour(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians,
+          germans,
+          germany,
+          infantry(gameData).create(2, russians),
+          artillery(gameData).create(5, germans));
+    }
+
+    /** The battleship the sunk carrier turns into fires back in the round of the first strike. */
+    @Test
+    void theNewUnitFightsInMainCombatAfterAFirstStrike() throws Exception {
+      changesWhenKilled(carrier(gameData), battleship(gameData), false);
+      final Collection<Unit> attacking = submarine(gameData).create(1, americans(gameData));
+      attacking.addAll(transport(gameData).create(4, americans(gameData)));
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          americans(gameData),
+          germans,
+          seaZone,
+          attacking,
+          carrier(gameData).create(1, germans));
+    }
+
+    /**
+     * The destroyer the sunk carrier turns into does not make the submarines fire once more in main
+     * combat, where they would fire beside a destroyer without WW2V2 rules.
+     */
+    @Test
+    void firstStrikersFireOnceThoughACasualtyTurnsIntoADestroyer() throws Exception {
+      setBooleanProperty(gameData, Constants.WW2V2, false);
+      changesWhenKilled(carrier(gameData), destroyer(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          americans(gameData),
+          germans,
+          seaZone,
+          submarine(gameData).create(2, americans(gameData)),
+          carrier(gameData).create(1, germans));
+    }
+
+    @Test
+    void theNewUnitFightsInMainCombatAfterAaFire() throws Exception {
+      changesWhenKilled(fighter(gameData), armour(gameData), false);
+      final Collection<Unit> defending = infantry(gameData).create(3, germans);
+      defending.addAll(aaGun(gameData).create(1, germans));
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData, russians, germans, germany, fighter(gameData).create(2, russians), defending);
+    }
+
+    /** The one destroyer left in round 2 sinks the battleship only if it took over the damage. */
+    @Test
+    void theNewUnitIsOnItsLastHitPointWhenAttributesAreTranslated() throws Exception {
+      changesWhenKilled(transport(gameData), battleship(gameData), true);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          americans(gameData),
+          germans,
+          seaZone,
+          destroyer(gameData).create(2, americans(gameData)),
+          transport(gameData).create(1, germans));
+    }
+
+    @Test
+    void theNewUnitIsUndamagedWhenAttributesAreNotTranslated() throws Exception {
+      changesWhenKilled(transport(gameData), battleship(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          americans(gameData),
+          germans,
+          seaZone,
+          destroyer(gameData).create(2, americans(gameData)),
+          transport(gameData).create(1, germans));
+    }
+
+    /** A unit with several hit points changes only once the last one is gone. */
+    @Test
+    void aMultiHitUnitChangesOnItsLastHit() throws Exception {
+      changesWhenKilled(battleship(gameData), destroyer(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          americans(gameData),
+          germans,
+          seaZone,
+          destroyer(gameData).create(3, americans(gameData)),
+          battleship(gameData).create(1, germans));
+    }
+
+    @Test
+    void aRuinIsLeftToTheDefenderThatHolds() throws Exception {
+      changesWhenKilled(infantry(gameData), factory(), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians,
+          germans,
+          germany,
+          armour(gameData).create(2, russians),
+          infantry(gameData).create(3, germans));
+    }
+
+    /** The two ruins of the first round are captured, but the engine still counts the last one. */
+    @Test
+    void ruinsAreCapturedByTheAttackerUnlessTheyAreNew() throws Exception {
+      infantry(gameData).getUnitAttachment().setDefense(0);
+      changesWhenKilled(infantry(gameData), factory(), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians,
+          germans,
+          germany,
+          armour(gameData).create(2, russians),
+          infantry(gameData).create(3, germans));
+    }
+
+    @Test
+    void unitsThatChangeIntoEachOtherEndTheBattleAtTheRoundLimit() throws Exception {
+      gameData.getProperties().set(Constants.LAND_BATTLE_ROUNDS, 4);
+      changesWhenKilled(infantry(gameData), armour(gameData), false);
+      changesWhenKilled(armour(gameData), infantry(gameData), false);
+
+      assertIdenticalSurvivorsUnderAlwaysHits(
+          gameData,
+          russians,
+          germans,
+          germany,
+          fighter(gameData).create(9, russians),
+          infantry(gameData).create(2, germans));
+    }
+
+    private UnitType factory() {
+      return gameData.getUnitTypeList().getUnitTypeOrThrow(Constants.UNIT_TYPE_FACTORY);
+    }
+
+    private static void changesWhenKilled(
+        final UnitType type, final UnitType newType, final boolean translateAttributes)
+        throws Exception {
+      final var attachment = type.getUnitAttachment();
+      attachment
+          .getPropertyOrThrow("whenHitPointsDamagedChangesInto")
+          .setValue(Map.of(attachment.getHitPoints(), Tuple.of(translateAttributes, newType)));
+    }
+  }
+
   private static GamePlayer player(final GameData gameData, final String name) {
     return gameData.getPlayerList().getPlayerId(name);
   }
@@ -1103,67 +1850,6 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
   private static Collection<Unit> units(
       final GameData gameData, final String type, final int count, final GamePlayer owner) {
     return gameData.getUnitTypeList().getUnitTypeOrThrow(type).create(count, owner);
-  }
-
-  /**
-   * The exact-equality oracle: one {@code alwaysHits} run through both paths must leave the same
-   * per-unit-type survivor counts on each side. Single-type or engine-default-order fights are used
-   * so the casualty <em>order</em> is not itself a variable — see the class note on OOL injection.
-   *
-   * <pre>
-   * (1) oracle: real BattleCalculator, alwaysHits, one run -> remaining units per side
-   * (2) new: adapter bakes a scenario, reference simulator runs it alwaysHits, one run
-   * (3) validate: attacker survivors by type equal; defender survivors by type equal
-   * </pre>
-   */
-  private static void assertIdenticalSurvivorsUnderAlwaysHits(
-      final GameData gameData,
-      final GamePlayer attacker,
-      final GamePlayer defender,
-      final Territory location,
-      final Collection<Unit> attacking,
-      final Collection<Unit> defending) {
-    // One shared alwaysHits source feeds both sides through the bridge, so the oracle and the new
-    // path draw from identical dice; safe to share because every roll is a deterministic 0.
-    final ScriptedRandomSource dice = ScriptedRandomSource.alwaysHits();
-    final BattleCalculator oracle = new BattleCalculator(gameData);
-    oracle.setRandomSource(dice);
-    final var oracleResult =
-        oracle
-            .calculate(
-                attacker,
-                defender,
-                location,
-                attacking,
-                defending,
-                List.of(),
-                TerritoryEffectHelper.getEffects(location),
-                false,
-                1)
-            .getResults()
-            .get(0);
-
-    final BattleScenario scenario =
-        new GameDataBattleAdapter()
-            .toScenario(
-                attacker,
-                defender,
-                location,
-                attacking,
-                defending,
-                List.of(),
-                TerritoryEffectHelper.getEffects(location),
-                new BattleOptions(false, List.of(), List.of()));
-    final BattleResult newResult =
-        new ReferenceBattleSimulator()
-            .simulate(scenario, 1, new EngineRandomSource(dice))
-            .results()
-            .get(0);
-
-    assertThat(countByType(newResult.attackerSurvivors()))
-        .isEqualTo(countByType(oracleResult.getRemainingAttackingUnits()));
-    assertThat(countByType(newResult.defenderSurvivors()))
-        .isEqualTo(countByType(oracleResult.getRemainingDefendingUnits()));
   }
 
   // An editable rule flag is read from the editable-property store before the map that set(String,
@@ -1281,21 +1967,5 @@ class BattleCalcDifferentialTest extends AbstractClientSettingTestCase {
     ua.setIsAaForCombatOnly(true);
     ua.setOffensiveAttackAa(0);
     ua.setTargetsAa(Set.of(nonAirTarget));
-  }
-
-  private static Map<String, Integer> countByType(final Collection<Unit> units) {
-    final Map<String, Integer> counts = new HashMap<>();
-    for (final Unit unit : units) {
-      counts.merge(unit.getType().getName(), 1, Integer::sum);
-    }
-    return counts;
-  }
-
-  private static Map<String, Integer> countByType(final Force survivors) {
-    final Map<String, Integer> counts = new HashMap<>();
-    survivors
-        .counts()
-        .forEach((key, count) -> counts.merge(key.profile().type().name(), count, Integer::sum));
-    return counts;
   }
 }

@@ -78,7 +78,8 @@ public class CasualtySelector {
             ? extraHits
             : dice.getHits();
 
-    if (EditDelegate.getEditMode(data.getProperties()) && !player.isAi()) {
+    // The null player (neutrals) is played by the WeakAi created above, but isAi() is false for it.
+    if (EditDelegate.getEditMode(data.getProperties()) && !player.isAi() && !player.isNull()) {
       return tripleaPlayer.selectCasualties(
           targetsToPickFrom,
           dependents,
@@ -331,6 +332,11 @@ public class CasualtySelector {
       final Collection<Unit> targets,
       final Map<Unit, Collection<Unit>> dependents,
       final GameProperties properties) {
+    // Units of two types are never one category, so most calls needn't work the categories out
+    final UnitType type = CollectionUtils.getAny(targets).getType();
+    if (!targets.stream().allMatch(Matches.unitIsOfType(type))) {
+      return false;
+    }
     final boolean separateByRetreatPossibility = Properties.getPartialAmphibiousRetreat(properties);
     final Set<UnitCategory> categorized =
         UnitSeparator.categorize(

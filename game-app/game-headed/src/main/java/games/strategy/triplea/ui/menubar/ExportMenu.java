@@ -2,9 +2,12 @@ package games.strategy.triplea.ui.menubar;
 
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.export.GameDataExporter;
+import games.strategy.engine.framework.ExportFolder;
 import games.strategy.engine.framework.GameDataUtils;
+import games.strategy.engine.framework.I18n;
 import games.strategy.engine.history.History;
 import games.strategy.engine.history.HistoryNode;
+import games.strategy.engine.history.HistoryView;
 import games.strategy.triplea.EngineImageLoader;
 import games.strategy.triplea.printgenerator.SetupFrame;
 import games.strategy.triplea.printgenerator.StatsInfo;
@@ -47,31 +50,37 @@ final class ExportMenu {
   private static final String DATE_TIME_FORMAT_FILE_NAME = "yyyy_MM_dd";
 
   public static JMenu get(final TripleAFrame frame) {
-    return new JMenuBuilder("Export", TripleAMenuBar.Mnemonic.EXPORT.getMnemonicCode())
+    return new JMenuBuilder(
+            I18n.text("game.ExportMenu.export"), TripleAMenuBar.Mnemonic.EXPORT.getMnemonicCode())
         .addMenuItem(
             // TODO: create a second menu option for parsing current attachments
             new JMenuItemBuilder(
-                    "Export game.xml File (Beta)", Mnemonic.EXPORT_XML.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportXml"), Mnemonic.EXPORT_XML.getMnemonicCode())
                 .actionListener(() -> exportXmlFile(frame)))
         .addMenuItem(
             new JMenuItemBuilder(
-                    "Export Short Game Stats", Mnemonic.EXPORT_STATS_SHORT.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportShortStats"),
+                    Mnemonic.EXPORT_STATS_SHORT.getMnemonicCode())
                 .actionListener(() -> createAndSaveStats(frame, false)))
         .addMenuItem(
             new JMenuItemBuilder(
-                    "Export Full Game Stats", Mnemonic.EXPORT_STATS_FULL.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportFullStats"),
+                    Mnemonic.EXPORT_STATS_FULL.getMnemonicCode())
                 .actionListener(() -> createAndSaveStats(frame, true)))
         .addMenuItem(
             new JMenuItemBuilder(
-                    "Export Setup Charts", Mnemonic.EXPORT_CHARTS_SETUP.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportSetupCharts"),
+                    Mnemonic.EXPORT_CHARTS_SETUP.getMnemonicCode())
                 .actionListener(() -> exportSetupCharts(frame)))
         .addMenuItem(
             new JMenuItemBuilder(
-                    "Export Unit Charts", Mnemonic.EXPORT_CHARTS_UNIT.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportUnitCharts"),
+                    Mnemonic.EXPORT_CHARTS_UNIT.getMnemonicCode())
                 .actionListener(() -> exportUnitCharts(frame)))
         .addMenuItem(
             new JMenuItemBuilder(
-                    "Export Gameboard Picture", Mnemonic.EXPORT_PICTURE.getMnemonicCode())
+                    I18n.text("game.ExportMenu.exportGameboardPicture"),
+                    Mnemonic.EXPORT_PICTURE.getMnemonicCode())
                 .actionListener(() -> saveScreenshot(frame)))
         .build();
   }
@@ -82,7 +91,7 @@ final class ExportMenu {
     final Path gameXmlPath =
         gameData.getGameXmlPath(frame.getUiContext().getMapLocation()).orElse(null);
     if (gameXmlPath == null) {
-      JOptionPane.showMessageDialog(frame, "Error: Existing XML file not found.");
+      JOptionPane.showMessageDialog(frame, I18n.text("game.ExportMenu.xmlNotFound"));
       return;
     }
     final String defaultFileName =
@@ -94,7 +103,8 @@ final class ExportMenu {
                     gameData.getCurrentRound()))
             + ".xml";
 
-    FileChooser.chooseExportFileWithDefaultName(frame, defaultFileName)
+    FileChooser.chooseExportFileWithDefaultName(frame, ExportFolder.get(), defaultFileName)
+        .map(ExportFolder::remember)
         .ifPresent(
             path -> {
               try (GameData.Unlocker ignored = gameData.acquireReadLock()) {
@@ -137,7 +147,8 @@ final class ExportMenu {
     final CompletableFuture<GameData> cloneCompletableFuture =
         getGameDataCloneWithHistory(gameData);
     Optional<Path> chosenFilePath =
-        FileChooser.chooseExportFileWithDefaultName(frame, defaultFileName);
+        FileChooser.chooseExportFileWithDefaultName(frame, ExportFolder.get(), defaultFileName)
+            .map(ExportFolder::remember);
     chosenFilePath.ifPresent(
         path ->
             StatsInfo.export(
@@ -149,7 +160,7 @@ final class ExportMenu {
    * copying task.
    *
    * @return {@link GameData} clone as {@link CompletableFuture} incl. {@link History} which has
-   *     already {@link History#enableSeeking(HistoryPanel)} called. Fails with {@link
+   *     already {@link History#enableSeeking(HistoryView)} called. Fails with {@link
    *     IllegalStateException} in case the cloning fails.
    */
   private CompletableFuture<GameData> getGameDataCloneWithHistory(final GameData gameData) {
@@ -161,12 +172,14 @@ final class ExportMenu {
     final GameData gameData = frame.getGame().getData();
     final String defaultFileName =
         FileNameUtils.removeIllegalCharacters(gameData.getGameName()) + "_unit_stats.html";
-    FileChooser.chooseExportFileWithDefaultName(frame, defaultFileName)
+    FileChooser.chooseExportFileWithDefaultName(frame, ExportFolder.get(), defaultFileName)
+        .map(ExportFolder::remember)
         .ifPresent(
             path -> {
               try (Writer writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
                 writer.write(
                     UnitStatsTable.getUnitStatsTable(gameData, frame.getUiContext())
+                        .replace("<head>", "<head><meta charset=\"utf-8\">")
                         .replaceAll("</?p>|</tr>", "$0\r\n")
                         .replaceAll("(?i)<img[^>]+/>", ""));
               } catch (final IOException e1) {
@@ -177,7 +190,7 @@ final class ExportMenu {
 
   private static void exportSetupCharts(final TripleAFrame frame) {
     JFrameBuilder.builder()
-        .title("Export Setup Charts")
+        .title(I18n.text("game.ExportMenu.exportSetupCharts"))
         .locateRelativeTo(frame)
         .iconImage(EngineImageLoader.loadFrameIcon())
         .pack()

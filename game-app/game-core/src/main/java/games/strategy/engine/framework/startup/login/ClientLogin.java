@@ -1,16 +1,11 @@
 package games.strategy.engine.framework.startup.login;
 
-import com.google.common.annotations.VisibleForTesting;
 import games.strategy.net.IConnectionLogin;
-import java.awt.Component;
+import games.strategy.net.NetworkVersion;
 import java.util.HashMap;
 import java.util.Map;
-import javax.swing.JOptionPane;
-import javax.swing.JPasswordField;
-import lombok.AllArgsConstructor;
-import org.jetbrains.annotations.NonNls;
-import org.triplea.java.Interruptibles;
-import org.triplea.swing.SwingAction;
+import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 
 /**
  * The client side of the peer-to-peer network game authentication protocol.
@@ -19,20 +14,26 @@ import org.triplea.swing.SwingAction;
  * the server. The client is responsible for obtaining the game password from the user and using it
  * to send a response to the server's challenge proving that the client knows the game password.
  */
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ClientLogin implements IConnectionLogin {
-  @NonNls static final String ENGINE_VERSION_PROPERTY = "Engine.Version";
+  private final ClientLoginUi ui;
 
-  private final Component parentComponent;
+  /** The host's {@link NetworkVersion}. We can play with it only if it is the same as ours. */
+  @Getter private volatile int hostNetworkVersion = NetworkVersion.CURRENT;
 
   @Override
   public Map<String, String> getProperties(final Map<String, String> challenge) {
     final Map<String, String> response = new HashMap<>();
+    NetworkVersion.addTo(response);
+    hostNetworkVersion = NetworkVersion.readFrom(challenge);
+    if (hostNetworkVersion != NetworkVersion.CURRENT) {
+      return response;
+    }
 
     if (Boolean.TRUE
         .toString()
         .equals(challenge.get(ClientLoginValidator.PASSWORD_REQUIRED_PROPERTY))) {
-      addAuthenticationResponseProperties(promptForPassword(), challenge, response);
+      addAuthenticationResponseProperties(ui.promptForPassword(), challenge, response);
     }
 
     return response;
@@ -49,33 +50,8 @@ public class ClientLogin implements IConnectionLogin {
     }
   }
 
-  @VisibleForTesting
-  protected String promptForPassword() {
-    return Interruptibles.awaitResult(
-            () ->
-                SwingAction.invokeAndWaitResult(
-                    () -> {
-                      final JPasswordField passwordField = new JPasswordField();
-                      passwordField.setColumns(15);
-                      final JOptionPane optionPane =
-                          new JOptionPane(
-                              passwordField,
-                              JOptionPane.QUESTION_MESSAGE,
-                              JOptionPane.DEFAULT_OPTION) {
-                            private static final long serialVersionUID = -6461902648509091914L;
-
-                            @Override
-                            public void selectInitialValue() {
-                              super.selectInitialValue();
-                              passwordField.requestFocusInWindow();
-                            }
-                          };
-                      optionPane
-                          .createDialog(parentComponent, "Enter a password to join the game")
-                          .setVisible(true);
-                      return new String(passwordField.getPassword());
-                    }))
-        .result
-        .orElse("");
+  @Override
+  public void onAssignedDifferentName(final String assignedName) {
+    ui.showAlreadyLoggedIn(assignedName);
   }
 }

@@ -2,53 +2,21 @@ package games.strategy.triplea.ai.pro.logging;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import games.strategy.engine.data.GameData;
+import games.strategy.engine.data.GamePlayer;
+import games.strategy.triplea.xml.TestMapGameData;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.triplea.config.product.ProductVersionReader;
 
 class ProLogUiTest {
 
   @AfterEach
-  void clearHandlers() {
-    ProLogUi.setExternalHandler(null);
+  void restoreLogWindow() {
     ProLogUi.setLogSink(null);
-  }
-
-  @Test
-  void externalHandlerReceivesLogMessages() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-
-    // ProLogger.info maps to Level.FINE; default ProLogSettings.logLevel is FINEST,
-    // so FINE passes the depth filter and notifyAiLogMessage is called synchronously
-    // via the external handler (no Swing indirection).
-    ProLogger.info("test message");
-
-    assertThat(captured).hasSize(1);
-    assertThat(captured.get(0)).contains("test message");
-  }
-
-  @Test
-  void externalHandlerReceivesDebugMessages() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-
-    ProLogger.debug("debug detail");
-
-    assertThat(captured).hasSize(1);
-    assertThat(captured.get(0)).contains("debug detail");
-  }
-
-  @Test
-  void clearingHandlerStopsCapture() {
-    final List<String> captured = new ArrayList<>();
-    ProLogUi.setExternalHandler(captured::add);
-    ProLogUi.setExternalHandler(null);
-
-    ProLogger.info("should not appear");
-
-    assertThat(captured).isEmpty();
+    ProLogUi.setLogDisplay(null);
   }
 
   @Test
@@ -70,5 +38,80 @@ class ProLogUiTest {
     ProLogUi.notifyAiLogMessage("Starting combat move phase");
 
     assertThat(sink).isEmpty();
+  }
+
+  @Test
+  void attachedLogDisplayReceivesAiLogMessages() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+
+    ProLogUi.notifyAiLogMessage("Starting combat move phase");
+
+    assertThat(display.messages).containsExactly("Starting combat move phase");
+  }
+
+  @Test
+  void logSinkTakesAiLogMessagesFromTheLogDisplay() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+    final List<String> sink = new ArrayList<>();
+    ProLogUi.setLogSink(sink::add);
+
+    ProLogUi.notifyAiLogMessage("Starting combat move phase");
+
+    assertThat(sink).containsExactly("Starting combat move phase");
+    assertThat(display.messages).isEmpty();
+  }
+
+  @Test
+  void logDisplayIsNotifiedOnceForEachNewRoundAndPlayer() {
+    final RecordingDisplay display = new RecordingDisplay();
+    ProLogUi.setLogDisplay(display);
+
+    final GameData data = TestMapGameData.WW2V3_1941.getGameData();
+    data.getSequence().setRoundOffset(6);
+    final GamePlayer germans = data.getPlayerList().getPlayerId("Germans");
+    final GamePlayer russians = data.getPlayerList().getPlayerId("Russians");
+
+    ProLogUi.notifyStartOfRound(data, germans);
+    ProLogUi.notifyStartOfRound(data, germans);
+    ProLogUi.notifyStartOfRound(data, russians);
+
+    assertThat(display.rounds).containsExactly("7-Germans", "7-Russians");
+    assertThat(display.messages)
+        .containsExactly(
+            ProLogUi.buildLogHeader(data, germans), ProLogUi.buildLogHeader(data, russians));
+  }
+
+  @Test
+  void logHeaderSaysWhereTheLogComesFrom() {
+    final GameData data = TestMapGameData.WW2V3_1941.getGameData();
+    data.setMapName("world_war_ii_v3");
+    data.setGameName("World War II v3 1941");
+    data.getSequence().setRoundOffset(2);
+
+    final String header =
+        ProLogUi.buildLogHeader(data, data.getPlayerList().getPlayerId("Germans"));
+
+    assertThat(header)
+        .isEqualTo(
+            "TripleA %s, Map: world_war_ii_v3, Game: World War II v3 1941, "
+                    .formatted(ProductVersionReader.getCurrentVersion())
+                + "Player: Germans, Round: 3");
+  }
+
+  private static final class RecordingDisplay implements ProLogDisplay {
+    private final List<String> messages = new ArrayList<>();
+    private final List<String> rounds = new ArrayList<>();
+
+    @Override
+    public void addMessage(final String message) {
+      messages.add(message);
+    }
+
+    @Override
+    public void notifyNewRound(final int round, final String playerName) {
+      rounds.add(round + "-" + playerName);
+    }
   }
 }

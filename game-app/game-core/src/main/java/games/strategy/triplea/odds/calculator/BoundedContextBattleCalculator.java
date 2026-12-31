@@ -8,6 +8,7 @@ import games.strategy.engine.data.Unit;
 import games.strategy.engine.random.IRandomSource;
 import games.strategy.engine.random.PlainRandomSource;
 import games.strategy.triplea.odds.calculator.adapter.BoundedContextAggregateResults;
+import games.strategy.triplea.odds.calculator.adapter.CargoSurvivors;
 import games.strategy.triplea.odds.calculator.adapter.EngineRandomSource;
 import games.strategy.triplea.odds.calculator.adapter.GameDataBattleAdapter;
 import games.strategy.triplea.odds.calculator.context.model.BattleOptions;
@@ -102,7 +103,8 @@ class BoundedContextBattleCalculator implements IBattleCalculator {
             bombarding,
             territoryEffects,
             options);
-    final SimulationResults results = simulate(scenario, runCount);
+    final SimulationResults results =
+        CargoSurvivors.settle(simulate(scenario, runCount), scenario, attacking, defending);
     final AggregateResults aggregateResults =
         new BoundedContextAggregateResults(results, attacking, defending);
     aggregateResults.setTime(System.currentTimeMillis() - start);
@@ -149,18 +151,17 @@ class BoundedContextBattleCalculator implements IBattleCalculator {
   }
 
   /**
-   * Collapses a parsed order-of-losses (a casualty-first unit list) into the distinct type sequence
-   * {@link BattleOptions} carries; a blank order yields an empty list and the reference default.
+   * The type of each unit in a parsed order-of-losses (a casualty-first unit list), as {@link
+   * BattleOptions} carries it; a blank order yields an empty list and the reference default.
    */
   private static List<UnitTypeId> orderOfLossTypes(
       final String ool, final Collection<Unit> units, final GameData data) {
-    final List<Unit> ordered = OrderOfLossesInputPanel.getUnitListByOrderOfLoss(ool, units, data);
+    final List<Unit> ordered = OrderOfLoss.getUnitListByOrderOfLoss(ool, units, data);
     if (ordered == null) {
       return List.of();
     }
     return ordered.stream()
         .map(unit -> new UnitTypeId(unit.getType().getName()))
-        .distinct()
         .collect(Collectors.toList());
   }
 }

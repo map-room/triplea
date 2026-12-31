@@ -22,12 +22,12 @@ import games.strategy.triplea.delegate.battle.steps.fire.general.FiringGroupSpli
 import games.strategy.triplea.delegate.power.calculator.CombatValueBuilder;
 import games.strategy.triplea.delegate.power.calculator.PowerStrengthAndRolls;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 import org.triplea.java.collections.CollectionUtils;
 
 public class CheckGeneralBattleEnd implements BattleStep {
@@ -100,10 +100,10 @@ public class CheckGeneralBattleEnd implements BattleStep {
         .noneMatch(Matches.unitIsNotInfrastructure());
   }
 
-  private Predicate<Unit> inAnyFiringGroup(Iterable<FiringGroup> firingGroups) {
-    return u ->
-        StreamSupport.stream(firingGroups.spliterator(), false)
-            .anyMatch(fg -> fg.getFiringUnits().contains(u));
+  private Predicate<Unit> inAnyFiringGroup(final Iterable<FiringGroup> firingGroups) {
+    final Set<Unit> firingUnits = new HashSet<>();
+    firingGroups.forEach(firingGroup -> firingUnits.addAll(firingGroup.getFiringUnits()));
+    return firingUnits::contains;
   }
 
   protected boolean isStalemate() {

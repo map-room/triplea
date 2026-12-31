@@ -1,7 +1,5 @@
 package games.strategy.triplea.ui;
 
-import static java.text.MessageFormat.format;
-
 import games.strategy.engine.data.Change;
 import games.strategy.engine.data.GameData;
 import games.strategy.engine.data.GameDataEvent;
@@ -11,6 +9,7 @@ import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.events.GameDataChangeListener;
 import games.strategy.engine.data.properties.GameProperties;
+import games.strategy.engine.framework.I18n;
 import games.strategy.engine.player.PlayerBridge;
 import games.strategy.triplea.Properties;
 import games.strategy.triplea.attachments.PlayerAttachment;
@@ -41,7 +40,6 @@ import org.triplea.java.collections.CollectionUtils;
 import org.triplea.swing.SwingComponents;
 
 class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
-  public static final String LBL_UNITS_LEFT_TO_PLACE = "Units left to place:";
   private static final long serialVersionUID = -4411301492537704785L;
   private final JLabel leftToPlaceLabel = createIndentedLabel();
   private final SimpleUnitPanel unitsToPlacePanel;
@@ -49,7 +47,8 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
   private final transient MapSelectionListener placeMapSelectionListener =
       new DefaultMapSelectionListener() {
 
-        private PlaceableUnits getUnitsToPlace(final Territory territory) {
+        /** Returns the player's units that could go in this type of territory. */
+        private Collection<Unit> getCandidateUnits(final Territory territory) {
           try (GameData.Unlocker ignored = getData().acquireReadLock()) {
             // not our territory
             if (!territory.isWater() && !territory.isOwnedBy(getCurrentPlayer())) {
@@ -57,10 +56,10 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
                 final PlayerAttachment pa = PlayerAttachment.get(territory.getOwner());
                 if ((pa == null || !pa.getGiveUnitControl().contains(getCurrentPlayer()))
                     && !territory.anyUnitsMatch(Matches.unitIsOwnedBy(getCurrentPlayer()))) {
-                  return new PlaceableUnits();
+                  return List.of();
                 }
               } else {
-                return new PlaceableUnits();
+                return List.of();
               }
             }
             // get the units that can be placed on this territory.
@@ -80,25 +79,7 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
             } else {
               units = CollectionUtils.getMatches(units, Matches.unitIsNotSea());
             }
-            if (units.isEmpty()) {
-              return new PlaceableUnits();
-            }
-            // TODO: This is a remote network fetch (bad).
-            // Though, the local place delegate is not a replacement. The server has
-            // the 'player' and 'bridge' attributes set, which is done server side
-            // and not client side. Using the local client bridge causes a NPE when
-            // a game-client (in a networked game) tries to place units.
-            final PlaceableUnits production =
-                ((IAbstractPlaceDelegate) getPlayerBridge().getRemoteDelegate())
-                    .getPlaceableUnits(units, territory);
-            if (production.isError()) {
-              JOptionPane.showMessageDialog(
-                  getTopLevelAncestor(),
-                  production.getErrorMessage(),
-                  "Cannot produce units",
-                  JOptionPane.INFORMATION_MESSAGE);
-            }
-            return production;
+            return units;
           }
         }
 
@@ -107,7 +88,29 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
           if (!isActive() || (e.getButton() != MouseEvent.BUTTON1)) {
             return;
           }
-          final PlaceableUnits placeableUnits = getUnitsToPlace(territory);
+          final Collection<Unit> candidateUnits = getCandidateUnits(territory);
+          if (candidateUnits.isEmpty()) {
+            return;
+          }
+          // The local place delegate is not a replacement for this call to the host. The host's has
+          // the 'player' and 'bridge' attributes set, and the local one doesn't, which causes a NPE
+          // when a game-client (in a networked game) tries to place units.
+          final IAbstractPlaceDelegate placeDelegate =
+              (IAbstractPlaceDelegate) getPlayerBridge().getRemoteDelegate();
+          callHost(
+              () -> placeDelegate.getPlaceableUnits(candidateUnits, territory),
+              placeableUnits -> chooseUnitsToPlace(placeableUnits, territory));
+        }
+
+        private void chooseUnitsToPlace(
+            final PlaceableUnits placeableUnits, final Territory territory) {
+          if (placeableUnits.isError()) {
+            JOptionPane.showMessageDialog(
+                getTopLevelAncestor(),
+                placeableUnits.getErrorMessage(),
+                I18n.text("actions.PlacePanel.cannotProduce"),
+                JOptionPane.INFORMATION_MESSAGE);
+          }
           final Collection<Unit> units = placeableUnits.getUnits();
           final int maxUnits = placeableUnits.getMaxUnits();
           if (units.isEmpty()) {
@@ -123,7 +126,7 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
               JOptionPane.showOptionDialog(
                   getTopLevelAncestor(),
                   scroll,
-                  format("Place units in {0}", territory.getName()),
+                  I18n.text("actions.PlacePanel.placeUnits", territory.getName()),
                   JOptionPane.OK_CANCEL_OPTION,
                   JOptionPane.PLAIN_MESSAGE,
                   null,
@@ -176,7 +179,7 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
     undoableMovesPanel = new UndoablePlacementsPanel(this);
     unitsToPlacePanel = new SimpleUnitPanel(map.getUiContext());
     getData().addGameDataEventListener(GameDataEvent.GAME_STEP_CHANGED, this::updateStep);
-    leftToPlaceLabel.setText(LBL_UNITS_LEFT_TO_PLACE);
+    leftToPlaceLabel.setText(I18n.text("actions.PlacePanel.unitsLeft"));
   }
 
   private void updateStep() {
@@ -257,7 +260,7 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
 
   @Override
   public void display(final GamePlayer gamePlayer) {
-    super.display(gamePlayer, " place");
+    super.display(gamePlayer, I18n.text("actions.PlacePanel.title", gamePlayer.getName()));
   }
 
   private void refreshActionLabelText(final boolean bid) {
@@ -265,8 +268,8 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
         () ->
             actionLabel.setText(
                 bid
-                    ? format("{0} place for bid", getCurrentPlayer().getName())
-                    : format("{0} place", getCurrentPlayer().getName())));
+                    ? I18n.text("actions.PlacePanel.bidTitle", getCurrentPlayer().getName())
+                    : I18n.text("actions.PlacePanel.title", getCurrentPlayer().getName())));
   }
 
   PlaceData waitForPlace(final boolean bid, final PlayerBridge playerBridge) {
@@ -291,7 +294,7 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
 
   @Override
   protected final void undoMoveSpecific() {
-    leftToPlaceLabel.setText(LBL_UNITS_LEFT_TO_PLACE);
+    leftToPlaceLabel.setText(I18n.text("actions.PlacePanel.unitsLeft"));
     updateUnits();
   }
 
@@ -311,8 +314,8 @@ class PlacePanel extends AbstractMovePanel implements GameDataChangeListener {
       final int option =
           JOptionPane.showConfirmDialog(
               getTopLevelAncestor(),
-              "You have not placed all your units yet.  Are you sure you want to end your turn?",
-              "Confirm End Turn",
+              I18n.text("actions.PlacePanel.confirmEndTurn"),
+              I18n.text("actions.PlacePanel.confirmEndTurnTitle"),
               JOptionPane.YES_NO_OPTION,
               JOptionPane.PLAIN_MESSAGE);
       if (option != JOptionPane.YES_OPTION) {

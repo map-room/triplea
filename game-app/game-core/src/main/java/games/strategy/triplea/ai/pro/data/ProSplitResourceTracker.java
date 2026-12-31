@@ -125,6 +125,12 @@ public class ProSplitResourceTracker extends ProResourceTracker {
         && poolRemaining(Pool.PACIFIC).allValuesEqual(0);
   }
 
+  /** Both pools together: the inherited single pool is always empty here. */
+  @Override
+  public int getRemainingPUs(final GameState data) {
+    return poolPUs(Pool.EUROPE) + poolPUs(Pool.PACIFIC);
+  }
+
   @Override
   public int getTempPUs(final GameState data) {
     return tempEurope.getInt(pusResource) + tempPacific.getInt(pusResource);

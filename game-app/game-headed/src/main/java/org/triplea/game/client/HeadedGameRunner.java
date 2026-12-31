@@ -17,10 +17,12 @@ import static games.strategy.triplea.Constants.PROPERTY_TRUE;
 
 import com.google.common.base.Throwables;
 import games.strategy.engine.ClientFileSystemHelper;
+import games.strategy.engine.auto.update.EngineVersionCheck;
 import games.strategy.engine.auto.update.UpdateChecks;
 import games.strategy.engine.framework.GameDataFileUtils;
 import games.strategy.engine.framework.GameShutdownRegistry;
-import games.strategy.engine.framework.I18nResourceBundle;
+import games.strategy.engine.framework.I18n;
+import games.strategy.engine.framework.UpdateNeededHandler;
 import games.strategy.engine.framework.lookandfeel.LookAndFeel;
 import games.strategy.engine.framework.map.download.DownloadMapsWindow;
 import games.strategy.engine.framework.map.file.system.loader.ZippedMapsExtractor;
@@ -31,9 +33,11 @@ import games.strategy.engine.framework.system.HttpProxy;
 import games.strategy.engine.framework.system.SystemProperties;
 import games.strategy.engine.framework.ui.MainFrame;
 import games.strategy.engine.framework.ui.background.BackgroundTaskRunner;
+import games.strategy.engine.posted.game.pbem.ForumPostErrorHandler;
+import games.strategy.engine.posted.game.pbem.HeadedTurnPoster;
 import games.strategy.triplea.settings.ClientSetting;
+import games.strategy.triplea.settings.SettingsWindow;
 import games.strategy.triplea.ui.MacOsIntegration;
-import games.strategy.ui.Util;
 import java.awt.Component;
 import java.awt.EventQueue;
 import java.awt.Frame;
@@ -52,6 +56,7 @@ import org.triplea.java.Interruptibles;
 import org.triplea.java.ThreadRunner;
 import org.triplea.map.description.file.MapDescriptionYamlGeneratorRunner;
 import org.triplea.swing.SwingAction;
+import org.triplea.thread.EventThreadChecks;
 import org.triplea.util.ExitStatus;
 
 /** Runs a headed game client. */
@@ -73,15 +78,15 @@ public final class HeadedGameRunner {
             Thread.currentThread()
                 .setUncaughtExceptionHandler(Thread.getDefaultUncaughtExceptionHandler()));
 
-    final Locale defaultLocale = Locale.getDefault();
-    if (!I18nResourceBundle.getMapSupportedLocales().contains(defaultLocale)) {
-      Locale.setDefault(Locale.US);
-    }
     ClientSetting.initialize();
+    I18n.setLanguage(ClientSetting.language.getValueOrThrow());
   }
 
   public static void initializeLookAndFeel() {
-    Interruptibles.await(() -> SwingAction.invokeAndWait(LookAndFeel::initialize));
+    Interruptibles.await(
+        () ->
+            SwingAction.invokeAndWait(
+                () -> LookAndFeel.initialize(SettingsWindow::updateLookAndFeel)));
   }
 
   public static void initializeDesktopIntegrations(final String[] args) {
@@ -151,11 +156,14 @@ public final class HeadedGameRunner {
 
     initializeDesktopIntegrations(args);
     SwingUtilities.invokeLater(ErrorMessage::initialize);
+    ForumPostErrorHandler.setHandler(HeadedTurnPoster::showForumPostError);
 
     ZippedMapsExtractor.builder()
         .downloadedMapsFolder(ClientFileSystemHelper.getUserMapsFolder())
         .progressIndicator(
-            unzipTask -> BackgroundTaskRunner.runInBackground("Unzipping map files", unzipTask))
+            unzipTask ->
+                BackgroundTaskRunner.runInBackground(
+                    I18n.text("setup.HeadedGameRunner.unzippingMaps"), unzipTask))
         .build()
         .unzipMapFiles();
 
@@ -163,7 +171,8 @@ public final class HeadedGameRunner {
         .downloadedMapsFolder(ClientFileSystemHelper.getUserMapsFolder())
         .progressIndicator(
             unzipTask ->
-                BackgroundTaskRunner.runInBackground("Generating map descriptor files", unzipTask))
+                BackgroundTaskRunner.runInBackground(
+                    I18n.text("setup.HeadedGameRunner.generatingDescriptors"), unzipTask))
         .build()
         .generateYamlFiles();
 
@@ -185,12 +194,19 @@ public final class HeadedGameRunner {
         () -> {
           headedServerSetupModel = new HeadedServerSetupModel(gameSelectorModel);
           MainFrame.buildMainFrame(headedServerSetupModel, gameSelectorModel);
+          UpdateNeededHandler.setHandler(
+              reason ->
+                  EngineVersionCheck.offerNeededUpdate(headedServerSetupModel.getUi(), reason));
           headedServerSetupModel.showSelectType();
+          // Read this first: showing the main frame clears the properties that it depends on.
+          final boolean checkForUpdates = UpdateChecks.shouldRun();
           ThreadRunner.runInNewThread(
               () -> {
                 showMainFrame();
                 gameSelectorModel.setReadyForSaveLoad();
-                UpdateChecks.launch(headedServerSetupModel.getUi());
+                if (checkForUpdates) {
+                  UpdateChecks.launch(headedServerSetupModel.getUi());
+                }
               });
         });
   }
@@ -286,7 +302,7 @@ public final class HeadedGameRunner {
 
   /** After the game has been left, call this. */
   public static void clientLeftGame() {
-    Util.ensureNotOnEventDispatchThread();
+    EventThreadChecks.ensureNotOnEventDispatchThread();
     Interruptibles.await(() -> SwingAction.invokeAndWait(headedServerSetupModel::showSelectType));
     showMainFrame();
   }

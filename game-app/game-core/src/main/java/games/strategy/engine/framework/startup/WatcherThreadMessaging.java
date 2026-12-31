@@ -1,24 +1,11 @@
 package games.strategy.engine.framework.startup;
 
-import games.strategy.triplea.UrlConstants;
-import java.awt.Component;
-import java.awt.Frame;
-import javax.swing.JOptionPane;
-import javax.swing.SwingUtilities;
-import lombok.AllArgsConstructor;
+import games.strategy.engine.framework.I18n;
 import lombok.extern.slf4j.Slf4j;
-import org.triplea.awt.OpenFileUtility;
 import org.triplea.util.ExitStatus;
 
 /** Interface to communicate lobby watcher events to user. */
 public interface WatcherThreadMessaging {
-  String COMPUTER_NOT_REACHABLE_ERROR_MESSAGE =
-"""
-Your computer is not reachable from the internet.
-Please make sure your Firewall allows incoming connections (hosting) for TripleA.
-(The firewall exception must be updated every time a new version of TripleA comes out.)
-And that your Router is configured to send TCP traffic the correct port  to your local ip address.""";
-
   /**
    * When a host posts a game to the lobby, the lobby will verify connectivity to the host via a
    * 'reverse connection' back to the game host. If the reverse connection fails then this method is
@@ -33,33 +20,8 @@ And that your Router is configured to send TCP traffic the correct port  to your
   class HeadlessWatcherThreadMessaging implements WatcherThreadMessaging {
     @Override
     public void handleCurrentGameHostNotReachable() {
-      log.error(COMPUTER_NOT_REACHABLE_ERROR_MESSAGE);
+      log.error(I18n.text("setup.WatcherThreadMessaging.notReachable"));
       ExitStatus.FAILURE.exit();
-    }
-  }
-
-  /** Shows UI notifications to the user. */
-  @AllArgsConstructor
-  class HeadedWatcherThreadMessaging implements WatcherThreadMessaging {
-    private final Component parent;
-
-    @Override
-    public void handleCurrentGameHostNotReachable() {
-      SwingUtilities.invokeLater(
-          () -> {
-            final Frame parentComponent = JOptionPane.getFrameForComponent(parent);
-            if (JOptionPane.showConfirmDialog(
-                    parentComponent,
-                    COMPUTER_NOT_REACHABLE_ERROR_MESSAGE
-                        + "\nWould you like to view the TripleA user-guide which has a "
-                        + "tutorial on how to host?",
-                    "View Help Website?",
-                    JOptionPane.YES_NO_OPTION)
-                == JOptionPane.YES_OPTION) {
-              OpenFileUtility.openUrl(parentComponent, UrlConstants.USER_GUIDE);
-            }
-            ExitStatus.FAILURE.exit();
-          });
     }
   }
 }

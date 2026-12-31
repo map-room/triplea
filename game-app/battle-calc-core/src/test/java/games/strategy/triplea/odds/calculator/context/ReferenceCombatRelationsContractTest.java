@@ -7,9 +7,11 @@ import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtur
 import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtures.sea;
 import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtures.submarine;
 import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtures.submarineTargetableByAir;
+import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtures.withAntiAir;
 import static games.strategy.triplea.odds.calculator.context.CombatProfileFixtures.withFlags;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import games.strategy.triplea.odds.calculator.context.model.AntiAir;
 import games.strategy.triplea.odds.calculator.context.model.CombatFlag;
 import games.strategy.triplea.odds.calculator.context.model.CombatProfile;
 import games.strategy.triplea.odds.calculator.context.model.Force;
@@ -18,9 +20,11 @@ import games.strategy.triplea.odds.calculator.context.model.Lifecycle;
 import games.strategy.triplea.odds.calculator.context.model.RulesProfile;
 import games.strategy.triplea.odds.calculator.context.model.Side;
 import games.strategy.triplea.odds.calculator.context.model.TargetFilter;
+import games.strategy.triplea.odds.calculator.context.model.UnitTypeId;
 import games.strategy.triplea.odds.calculator.context.reference.ReferenceCombatRelations;
 import games.strategy.triplea.odds.calculator.context.seam.CombatRelations;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -43,7 +47,7 @@ class ReferenceCombatRelationsContractTest {
   // Offense submerge is gated on 'submersibleSubs'; these cases isolate the enemy-composition side
   // of the rule, so they run with that property on.
   private static final RulesProfile SUBMERSIBLE_ON =
-      new RulesProfile(false, false, false, true, false, false, false);
+      new RulesProfile(false, false, false, true, false, false, false, false, false);
 
   private static Force forceOf(final CombatProfile profile, final int count) {
     return new Force(Map.of(new Key(profile, Lifecycle.ACTIVE), count));
@@ -60,18 +64,36 @@ class ReferenceCombatRelationsContractTest {
             new Key(second, Lifecycle.ACTIVE), secondCount));
   }
 
-  /** An AA gun's hits may only land on air; ground and sea profiles are never eligible. */
+  /** AA fire may only land on air; ground and sea profiles are never eligible. */
   @Test
-  void anAaGroupCanTargetOnlyAirUnits() {
-    final CombatProfile aaGun = aa("flak", 0, 1, 1);
+  void antiAirFireCanTargetOnlyAirUnits() {
     final CombatProfile enemyFighter = air("fighter", 3, 4, 1);
     final CombatProfile enemyInfantry = land("infantry", 1, 2, 1);
 
     final TargetFilter eligible =
-        relations.eligibleTargets(
-            aaGun, forceOf(aaGun, 1), forceOf(enemyFighter, 2, enemyInfantry, 2));
+        relations.antiAirTargets(aa("flak", 1), forceOf(enemyFighter, 2, enemyInfantry, 2));
 
     assertThat(eligible.eligibleTargets()).containsExactly(enemyFighter);
+  }
+
+  /** A TWW fighter shoots AA at rockets alone but fights every kind of unit in main combat. */
+  @Test
+  void antiAirFireReachesOnlyItsListedTypesWhileMainFireReachesEveryone() {
+    final CombatProfile interceptor =
+        withAntiAir(
+            air("fighter", 5, 6, 1),
+            new AntiAir(1, 1, 1, Set.of(new UnitTypeId("rocket")), "AA", false));
+    final CombatProfile rocket = air("rocket", 1, 0, 1);
+    final CombatProfile bomber = air("bomber", 6, 2, 1);
+    final Force enemy = forceOf(rocket, 1, bomber, 1);
+
+    assertThat(relations.antiAirTargets(interceptor, enemy).eligibleTargets())
+        .containsExactly(rocket);
+    assertThat(
+            relations
+                .eligibleTargets(interceptor, forceOf(interceptor, 1), enemy)
+                .eligibleTargets())
+        .containsExactlyInAnyOrder(rocket, bomber);
   }
 
   /**
@@ -210,7 +232,7 @@ class ReferenceCombatRelationsContractTest {
     final CombatProfile sub = submarine("uboat", 2, 1, 1);
     final CombatProfile enemyFighter = air("fighter", 3, 4, 1);
     final RulesProfile defendingMayRetreat =
-        new RulesProfile(false, false, false, false, true, false, false);
+        new RulesProfile(false, false, false, false, true, false, false, false, false);
 
     assertThat(
             relations.canSubmerge(
@@ -264,11 +286,12 @@ class ReferenceCombatRelationsContractTest {
     final Force noDestroyer = forceOf(plainEnemy, 1);
     final Force withDestroyer = forceOf(enemyDestroyer, 1);
     final RulesProfile none = RulesProfile.standard();
-    final RulesProfile ww2v2 = new RulesProfile(true, false, false, false, false, false, false);
+    final RulesProfile ww2v2 =
+        new RulesProfile(true, false, false, false, false, false, false, false, false);
     final RulesProfile defendingSneak =
-        new RulesProfile(false, true, false, false, false, false, false);
+        new RulesProfile(false, true, false, false, false, false, false, false, false);
     final RulesProfile bothSneakRules =
-        new RulesProfile(true, true, false, false, false, false, false);
+        new RulesProfile(true, true, false, false, false, false, false, false, false);
 
     // An enemy destroyer pins the sneak on either side, whatever the rules.
     assertThat(relations.firstStrikeNegated(Side.OFFENSE, friendly, withDestroyer, none)).isTrue();

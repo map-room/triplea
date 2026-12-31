@@ -5,8 +5,8 @@ import games.strategy.engine.message.MessageContext;
 import games.strategy.engine.message.RemoteName;
 import games.strategy.net.IConnectionChangeListener;
 import games.strategy.net.INode;
+import games.strategy.net.IServerMessenger;
 import games.strategy.net.Messengers;
-import games.strategy.net.ServerMessenger;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -26,7 +26,7 @@ public class ChatController implements IChatController {
   @NonNls private static final String CHAT_REMOTE = "_ChatRemote_";
   @NonNls private static final String CHAT_CHANNEL = "_ChatControl_";
   private final Messengers messengers;
-  private final ServerMessenger serverMessenger;
+  private final IServerMessenger serverMessenger;
 
   private final String chatName;
   private final Map<INode, Tag> chatters = new HashMap<>();
@@ -53,13 +53,15 @@ public class ChatController implements IChatController {
       };
 
   public ChatController(
-      final String name, final Messengers messengers, ServerMessenger serverMessenger) {
+      final String name, final Messengers messengers, IServerMessenger serverMessenger) {
     chatName = name;
     this.messengers = messengers;
     this.serverMessenger = serverMessenger;
     chatChannel = getChatChannelName(name);
     messengers.registerRemote(this, getChatControllerRemoteName(name));
     messengers.addConnectionChangeListener(connectionChangeListener);
+    messengers.dropBroadcasts(
+        new RemoteName(chatChannel, IChatChannel.class), serverMessenger::isMuted);
     startPinger();
   }
 
@@ -83,6 +85,11 @@ public class ChatController implements IChatController {
         180,
         60,
         TimeUnit.SECONDS);
+  }
+
+  /** Tells everybody in the chat something, in the name of the host. */
+  public void announce(final String message) {
+    getChatBroadcaster().chatOccurred(message);
   }
 
   // clean up
@@ -137,6 +144,9 @@ public class ChatController implements IChatController {
   @Override
   public void setStatus(final String status) {
     final INode node = MessageContext.getSender();
+    if (serverMessenger.isMuted(node)) {
+      return;
+    }
     if (Strings.isNullOrEmpty(status)) {
       chatterStatus.remove(node.getPlayerUserName());
     } else {

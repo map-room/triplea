@@ -1,5 +1,6 @@
 package games.strategy.triplea.ai.pro.data;
 
+import static games.strategy.triplea.delegate.GameDataTestUtil.aaGun;
 import static games.strategy.triplea.delegate.GameDataTestUtil.addTo;
 import static games.strategy.triplea.delegate.GameDataTestUtil.british;
 import static games.strategy.triplea.delegate.GameDataTestUtil.factory;
@@ -8,6 +9,7 @@ import static games.strategy.triplea.delegate.GameDataTestUtil.germans;
 import static games.strategy.triplea.delegate.GameDataTestUtil.infantry;
 import static games.strategy.triplea.delegate.GameDataTestUtil.japanese;
 import static games.strategy.triplea.delegate.GameDataTestUtil.removeFrom;
+import static games.strategy.triplea.delegate.GameDataTestUtil.russians;
 import static games.strategy.triplea.delegate.GameDataTestUtil.territory;
 import static games.strategy.triplea.delegate.GameDataTestUtil.transport;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -17,13 +19,17 @@ import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.MutableProperty;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
+import games.strategy.triplea.Constants;
 import games.strategy.triplea.ai.pro.ProData;
+import games.strategy.triplea.attachments.TerritoryAttachment;
 import games.strategy.triplea.attachments.TerritoryEffectAttachment;
 import games.strategy.triplea.delegate.GameDataTestUtil;
+import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.TerritoryEffectHelper;
 import games.strategy.triplea.xml.TestMapGameData;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 class ProTerritoryManagerTest {
@@ -59,6 +65,100 @@ class ProTerritoryManagerTest {
     final ProTerritoryManager manager = planDefense(data, british);
 
     assertThat(manager.getDefendOptions().getUnitMoveMap().get(plane)).contains(westCanada);
+  }
+
+  @Test
+  void loadedTransportIsNotPlannedIntoSeaZoneThatBarsItsType() throws Exception {
+    final GameData data = TestMapGameData.DELEGATE_TEST.getGameData();
+    final GamePlayer british = british(data);
+    final Territory northSea = territory("North Sea Zone", data);
+    final Territory eastCanadaSea = territory("East Canada Sea Zone", data);
+    final Territory westSpainSea = territory("West Spain Sea Zone", data);
+    final Unit loadedTransport = transport(data).create(british);
+    final Unit cargo = infantry(data).create(british);
+    cargo.setTransportedBy(loadedTransport);
+    addTo(northSea, List.of(loadedTransport, cargo));
+    barTransportsFrom(eastCanadaSea, data);
+
+    final Set<Territory> seaMoves =
+        planDefense(data, british).getDefendOptions().getTransportList().stream()
+            .filter(t -> t.getTransport().equals(loadedTransport))
+            .flatMap(t -> t.getSeaTransportMap().keySet().stream())
+            .collect(Collectors.toSet());
+
+    assertThat(seaMoves).contains(northSea, westSpainSea).doesNotContain(eastCanadaSea);
+  }
+
+  @Test
+  void transportThatStartsTheTurnLoadedCanAssaultAnEnemyCoast() {
+    final GamePlayer british = british(transportData);
+    final Territory france = territory("France", transportData);
+    final Unit loadedTransport = transport(transportData).create(british);
+    final Unit cargo = infantry(transportData).create(british);
+    cargo.setTransportedBy(loadedTransport);
+    addTo(territory("6 Sea Zone", transportData), List.of(loadedTransport, cargo));
+    transportData.getSequence().setRoundAndStep(1, "Combat Move", british);
+
+    final ProData proData = new ProData();
+    proData.initializeSimulation(null, transportData, british);
+    final ProTerritoryManager manager = new ProTerritoryManager(null, proData);
+    manager.populateAttackOptions();
+
+    assertThat(manager.getAttackOptions().getTransportList())
+        .filteredOn(t -> t.getTransport().equals(loadedTransport))
+        .flatExtracting(t -> t.getTransportMap().keySet())
+        .contains(france);
+  }
+
+  @Test
+  void transportWithAnAaGunAboardCannotAssaultAnEnemyCoast() {
+    final GamePlayer british = british(transportData);
+    final Unit loadedTransport = transport(transportData).create(british);
+    final Unit infantry = infantry(transportData).create(british);
+    final Unit aaGun = aaGun(transportData).create(british);
+    infantry.setTransportedBy(loadedTransport);
+    aaGun.setTransportedBy(loadedTransport);
+    addTo(territory("6 Sea Zone", transportData), List.of(loadedTransport, infantry, aaGun));
+    transportData.getSequence().setRoundAndStep(1, "Combat Move", british);
+
+    final ProData proData = new ProData();
+    proData.initializeSimulation(null, transportData, british);
+    final ProTerritoryManager manager = new ProTerritoryManager(null, proData);
+    manager.populateAttackOptions();
+
+    assertThat(manager.getAttackOptions().getTransportList())
+        .filteredOn(t -> t.getTransport().equals(loadedTransport))
+        .flatExtracting(t -> t.getTransportMap().keySet())
+        .isEmpty();
+  }
+
+  @Test
+  void enemyTransportThatIsLoadedThreatensTheCoastItCanReach() {
+    final GamePlayer british = british(transportData);
+    final Territory france = territory("France", transportData);
+    final Unit loadedTransport = transport(transportData).create(british);
+    final Unit cargo = infantry(transportData).create(british);
+    cargo.setTransportedBy(loadedTransport);
+    addTo(territory("6 Sea Zone", transportData), List.of(loadedTransport, cargo));
+
+    final ProData proData = new ProData();
+    proData.initializeSimulation(null, transportData, germans(transportData));
+    final ProTerritoryManager manager = new ProTerritoryManager(null, proData);
+    manager.populateEnemyAttackOptions(List.of(), List.of(france));
+
+    assertThat(manager.getEnemyAttackOptions().getMax(france).getMaxAmphibUnits()).contains(cargo);
+  }
+
+  private static void barTransportsFrom(final Territory seaZone, final GameData data)
+      throws Exception {
+    final var marsh = TerritoryEffectHelper.getEffects(territory("West Canada", data));
+    TerritoryEffectAttachment.get(marsh.iterator().next())
+        .getPropertyOrThrow("unitsNotAllowed")
+        .setValue(List.of(transport(data)));
+    final var attachment =
+        new TerritoryAttachment(Constants.TERRITORY_ATTACHMENT_NAME, seaZone, data);
+    attachment.getPropertyOrThrow("territoryEffect").setValue(List.copyOf(marsh));
+    seaZone.addAttachment(Constants.TERRITORY_ATTACHMENT_NAME, attachment);
   }
 
   @Test
@@ -146,15 +246,21 @@ class ProTerritoryManagerTest {
     addTo(territory("Persia", data), factory(data).create(1, british(data)));
   }
 
-  private static boolean japaneseCanLandAmphibiouslyAtPersia(final GameData data) {
-    final Territory persia = territory("Persia", data);
+  private static boolean japaneseCanLandAmphibiouslyAtPersia(
+      final GameData data, final Territory... clearedTerritories) {
+    return !japaneseLandingAt(territory("Persia", data), data, clearedTerritories).isEmpty();
+  }
+
+  private static List<Unit> japaneseLandingAt(
+      final Territory target, final GameData data, final Territory... clearedTerritories) {
     final ProData proData = new ProData();
     proData.initializeSimulation(null, data, british(data));
     final ProTerritoryManager manager = new ProTerritoryManager(null, proData);
-    manager.populateEnemyAttackOptions(List.of(), List.of(persia));
-    return manager.getEnemyAttackOptions().getAll(persia).stream()
+    manager.populateEnemyAttackOptions(List.of(clearedTerritories), List.of(target));
+    return manager.getEnemyAttackOptions().getAll(target).stream()
         .flatMap(options -> options.getMaxAmphibUnits().stream())
-        .anyMatch(unit -> unit.isOwnedBy(japanese(data)));
+        .filter(unit -> unit.isOwnedBy(japanese(data)))
+        .toList();
   }
 
   @Test
@@ -169,11 +275,65 @@ class ProTerritoryManagerTest {
   }
 
   @Test
+  void ownUnitsInClearedTerritoryKeepCanalClosed() {
+    final GameData revised = TestMapGameData.REVISED.getGameData();
+    final Territory angloEgypt = territory("Anglo Egypt", revised);
+    setUpJapaneseTransportAtSuez(revised);
+    addTo(angloEgypt, infantry(revised).create(40, british(revised)));
+
+    assertThat(japaneseCanLandAmphibiouslyAtPersia(revised, angloEgypt)).isFalse();
+  }
+
+  @Test
+  void clearedUnitsOfAThirdSideDoNotKeepCanalClosed() {
+    final GameData revised = TestMapGameData.REVISED.getGameData();
+    final GamePlayer russians = russians(revised);
+    final Territory angloEgypt = territory("Anglo Egypt", revised);
+    setUpJapaneseTransportAtSuez(revised);
+    revised
+        .getRelationshipTracker()
+        .setRelationship(
+            british(revised),
+            russians,
+            revised.getRelationshipTypeList().getDefaultWarRelationship());
+    removeFrom(angloEgypt, angloEgypt.getUnits());
+    angloEgypt.setOwner(russians);
+    addTo(angloEgypt, infantry(revised).create(40, russians));
+
+    assertThat(japaneseCanLandAmphibiouslyAtPersia(revised, angloEgypt)).isTrue();
+  }
+
+  @Test
+  void enemyAmphibiousThreatThroughCanalIsMissedWhenOnlyAirCanAttackIt() {
+    final GameData revised = TestMapGameData.REVISED.getGameData();
+    setUpJapaneseTransportAtSuez(revised);
+    for (final Territory t : revised.getMap().getTerritories()) {
+      removeFrom(
+          t, t.getMatches(Matches.unitIsOwnedBy(germans(revised)).and(Matches.unitIsLand())));
+    }
+    addTo(territory("Libya", revised), fighter(revised).create(20, germans(revised)));
+
+    assertThat(japaneseCanLandAmphibiouslyAtPersia(revised)).isFalse();
+  }
+
+  @Test
   void enemyAmphibiousThreatCountsCanalAnEarlierAllyCanOpen() {
     final GameData revised = TestMapGameData.REVISED.getGameData();
     setUpJapaneseTransportAtSuez(revised);
 
     assertThat(japaneseCanLandAmphibiouslyAtPersia(revised)).isTrue();
+  }
+
+  @Test
+  void transportThatNeedsNoCanalCarriesOneLoadWhenAnAllyCanOpenOne() {
+    final GameData revised = TestMapGameData.REVISED.getGameData();
+    final Territory transJordan = territory("Trans-Jordan", revised);
+    removeFrom(territory("15 Sea Zone", revised), territory("15 Sea Zone", revised).getUnits());
+    addTo(territory("14 Sea Zone", revised), transport(revised).create(1, japanese(revised)));
+    addTo(territory("Southern Europe", revised), infantry(revised).create(6, japanese(revised)));
+    addTo(transJordan, factory(revised).create(1, british(revised)));
+
+    assertThat(japaneseLandingAt(transJordan, revised)).hasSize(2);
   }
 
   @Test

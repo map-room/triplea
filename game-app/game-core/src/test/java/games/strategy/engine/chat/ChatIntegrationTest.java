@@ -11,7 +11,6 @@ import games.strategy.net.IMessenger;
 import games.strategy.net.Messengers;
 import games.strategy.net.ServerMessenger;
 import games.strategy.net.TestServerMessenger;
-import games.strategy.net.websocket.ClientNetworkBridge;
 import games.strategy.triplea.settings.AbstractClientSettingTestCase;
 import java.time.Duration;
 import java.util.Collection;
@@ -93,6 +92,32 @@ final class ChatIntegrationTest extends AbstractClientSettingTestCase {
         });
   }
 
+  @Test
+  void messagesOfAMutedPlayerReachNobodyUntilUnmuted() {
+    runChatTest(
+        (server, client1, client2) -> {
+          assertThat(messenger.toggleMute("client1")).contains(true);
+          client1.sendMessage("while muted");
+          // the server handles the messages of one player in order
+          client1.sendSlap(UserName.of("client2"));
+          client2.sendMessage("from client2");
+          waitFor(
+              () ->
+                  assertThat(serverChatMessageListener.lastMessageReceived)
+                      .hasValue("from client2"));
+
+          assertThat(messenger.toggleMute("client1")).contains(false);
+          client1.sendMessage("after unmuting");
+          waitFor(
+              () ->
+                  assertThat(client2ChatMessageListener.lastMessageReceived)
+                      .hasValue("after unmuting"));
+
+          assertThat(serverChatMessageListener.messageCount).hasValue(2);
+          assertThat(client2ChatMessageListener.messageCount).hasValue(2);
+        });
+  }
+
   private void runChatTest(final ChatTest chatTest) {
     assertTimeoutPreemptively(
         Duration.ofSeconds(15),
@@ -133,8 +158,7 @@ final class ChatIntegrationTest extends AbstractClientSettingTestCase {
   }
 
   private static Chat newChat(final Messengers messengers) {
-    return new Chat(
-        new MessengersChatTransmitter(CHAT_NAME, messengers, ClientNetworkBridge.NO_OP_SENDER));
+    return new Chat(new MessengersChatTransmitter(CHAT_NAME, messengers));
   }
 
   private static void waitFor(final Runnable assertion) throws InterruptedException {

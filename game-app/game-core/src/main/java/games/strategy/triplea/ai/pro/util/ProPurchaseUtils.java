@@ -16,6 +16,7 @@ import games.strategy.triplea.UnitUtils;
 import games.strategy.triplea.ai.pro.ProData;
 import games.strategy.triplea.ai.pro.data.ProPlaceTerritory;
 import games.strategy.triplea.ai.pro.data.ProPurchaseOption;
+import games.strategy.triplea.ai.pro.data.ProPurchaseOptionMap;
 import games.strategy.triplea.ai.pro.data.ProPurchaseTerritory;
 import games.strategy.triplea.ai.pro.logging.ProLogger;
 import games.strategy.triplea.attachments.RulesAttachment;
@@ -150,20 +151,21 @@ public final class ProPurchaseUtils {
 
     ProLogger.info("Find all bid territories");
     final GameData data = proData.getData();
-
-    // Find all territories that I can place units on
-    final Set<Territory> ownedOrHasUnitTerritories =
-        new HashSet<>(data.getMap().getTerritoriesOwnedBy(player));
-    ownedOrHasUnitTerritories.addAll(proData.getMyUnitTerritories());
-    final List<Territory> potentialTerritories =
-        CollectionUtils.getMatches(
-            ownedOrHasUnitTerritories,
-            Matches.territoryIsPassableAndNotRestrictedAndOkByRelationships(
-                player, false, false, false, false, false));
-
-    // Create purchase territory holder for each factory territory
     return getProPurchaseTerritoryMapFromTerritories(
-        potentialTerritories, t -> new ProPurchaseTerritory(t, data, player, 1, true));
+        findBidPlaceTerritories(proData, player),
+        t -> new ProPurchaseTerritory(t, data, player, 1, true));
+  }
+
+  /** The territories {@code player} owns or has units in, where it can place bid units. */
+  public static List<Territory> findBidPlaceTerritories(
+      final ProData proData, final GamePlayer player) {
+    final Set<Territory> ownedOrHasUnitTerritories =
+        new HashSet<>(proData.getData().getMap().getTerritoriesOwnedBy(player));
+    ownedOrHasUnitTerritories.addAll(proData.getMyUnitTerritories());
+    return CollectionUtils.getMatches(
+        ownedOrHasUnitTerritories,
+        Matches.territoryIsPassableAndNotRestrictedAndOkByRelationships(
+            player, false, false, false, false, false));
   }
 
   private static Map<Territory, ProPurchaseTerritory> getProPurchaseTerritoryMapFromTerritories(
@@ -245,20 +247,24 @@ public final class ProPurchaseUtils {
     return Properties.getPlaceInAnyTerritory(data.getProperties()) && ra != null && rule.test(ra);
   }
 
-  /** Approximates {@code AbstractPlaceDelegate#getMaxUnitsToBePlacedFrom} for a whole turn. */
-  private static int getUnitProduction(
+  /**
+   * How many units {@code player} can place from {@code territory} in a turn. Approximates {@code
+   * AbstractPlaceDelegate#getMaxUnitsToBePlacedFrom}.
+   */
+  public static int getUnitProduction(
       final GameState data, final Territory territory, final GamePlayer player) {
     final Predicate<Unit> factoryMatch =
         Matches.unitIsOwnedAndIsFactoryOrCanProduceUnits(player)
             .and(Matches.unitIsBeingTransported().negate())
             .and((territory.isWater() ? Matches.unitIsLand() : Matches.unitIsSea()).negate());
-    final Collection<Unit> factoryUnits = territory.getMatches(factoryMatch);
     final boolean originalFactory =
         TerritoryAttachment.get(territory)
             .map(TerritoryAttachment::getOriginalFactory)
             .orElse(false);
     final boolean playerIsOriginalOwner =
-        !factoryUnits.isEmpty() && player.equals(getOriginalFactoryOwner(territory, player));
+        territory.anyUnitsMatch(factoryMatch)
+            && territory.anyUnitsMatch(
+                Matches.unitCanProduceUnits().and(u -> player.equals(u.getOriginalOwner())));
     final RulesAttachment ra = player.getRulesAttachment();
     if (originalFactory && playerIsOriginalOwner) {
       if (ra != null && ra.getMaxPlacePerTerritory() != -1) {
@@ -296,21 +302,6 @@ public final class ProPurchaseUtils {
       }
     }
     return constructionTypesPerTurn.totalValues();
-  }
-
-  private static GamePlayer getOriginalFactoryOwner(
-      final Territory territory, final GamePlayer player) {
-
-    final Collection<Unit> factoryUnits = territory.getMatches(Matches.unitCanProduceUnits());
-    if (factoryUnits.isEmpty()) {
-      throw new IllegalStateException("No factory in territory: " + territory);
-    }
-    for (final Unit factory2 : factoryUnits) {
-      if (player.equals(factory2.getOriginalOwner())) {
-        return factory2.getOriginalOwner();
-      }
-    }
-    return CollectionUtils.getAny(factoryUnits).getOriginalOwner();
   }
 
   /** Comparator that sorts cheaper units before expensive ones. */
@@ -393,5 +384,21 @@ public final class ProPurchaseUtils {
       }
     }
     return unitsToConsume;
+  }
+
+  /** The strongest warships {@code owner} can buy with {@code pus}, all of one type. */
+  public static List<Unit> findBestFleet(
+      final GamePlayer owner, final int pus, final GameData data) {
+    // shortcut: ignores the owner's factory slots, count them if this overrates a small navy
+    return new ProPurchaseOptionMap(owner, data, true)
+        .getSeaDefenseOptions().stream()
+            .filter(option -> !option.isTransport() && option.getCost() > 0)
+            .max(Comparator.comparingDouble(ProPurchaseOption::getDefenseEfficiency))
+            .map(
+                option ->
+                    option
+                        .getUnitType()
+                        .createTemp(pus / option.getCost() * option.getQuantity(), owner))
+            .orElse(List.of());
   }
 }

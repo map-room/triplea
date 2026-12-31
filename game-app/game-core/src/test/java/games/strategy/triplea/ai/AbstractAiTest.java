@@ -141,6 +141,13 @@ class AbstractAiTest {
     return out;
   }
 
+  @Test
+  void fixedDiceAreCountedFromZero() {
+    final int[] dice = new WeakAi("British").selectFixedDice(100, 0, "tech", 2);
+
+    assertThat(dice).containsOnly(0, 1);
+  }
+
   private static Boolean[] boxed(final boolean[] values) {
     final Boolean[] boxed = new Boolean[values.length];
     for (int i = 0; i < values.length; i++) {
