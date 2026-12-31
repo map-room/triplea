@@ -64,6 +64,11 @@ public class ProResourceTracker {
     removeTempPurchase(ppo);
   }
 
+  /** Territory-aware overload; default delegates to {@link #removePurchase(ProPurchaseOption)}. */
+  public void removePurchase(final ProPurchaseOption ppo, final Territory placeTerr) {
+    removePurchase(ppo);
+  }
+
   public void purchase(final ProPurchaseOption ppo) {
     resources.subtract(ppo.getCosts());
   }

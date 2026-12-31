@@ -85,6 +85,15 @@ final class ProSplitResourceTrackerTest {
   }
 
   @Test
+  void removePurchaseRefundsThePoolThatPaid() {
+    final ProSplitResourceTracker t = new ProSplitResourceTracker(10, 10, poolByTerritory, data);
+    t.purchase(ppoCost(5), tPacific);
+    t.removePurchase(ppoCost(5), tPacific);
+    assertThat(t.poolPUs(ProSplitResourceTracker.Pool.PACIFIC)).isEqualTo(10);
+    assertThat(t.poolPUs(ProSplitResourceTracker.Pool.EUROPE)).isEqualTo(10);
+  }
+
+  @Test
   void remainingPusSpansBothPools() {
     final ProSplitResourceTracker t = new ProSplitResourceTracker(12, 6, poolByTerritory, data);
     t.purchase(ppoCost(5), tEurope);
