@@ -412,7 +412,7 @@ class ProPurchaseAi {
     int bought = 0;
     while (deficit > 0
         && best.equals(findCheapestDefence(ppt, purchaseTerritories, purchaseOptions))) {
-      resourceTracker.purchase(best.get());
+      resourceTracker.purchase(best.get(), ppt.getTerritory());
       addUnitsToPlace(place, best.get().createTempUnits());
       bought += best.get().getQuantity();
       deficit -= strength;
@@ -577,7 +577,7 @@ class ProPurchaseAi {
           t);
       final Optional<ProPurchaseOption> fighter = bestTradeFighter(options, flightToFront);
       if (fighter.isPresent()) {
-        resourceTracker.purchase(fighter.get());
+        resourceTracker.purchase(fighter.get(), t);
         addUnitsToPlace(place, fighter.get().createTempUnits());
         ProLogger.info(
             String.format(
@@ -986,7 +986,7 @@ class ProPurchaseAi {
         break;
       }
       final List<Unit> units = selected.get().createTempUnits();
-      resourceTracker.tempPurchase(selected.get());
+      resourceTracker.tempPurchase(selected.get(), sea);
       remainingUnitProduction -= selected.get().getQuantity();
       ships.addAll(units);
       fleet.addAll(units);
@@ -2049,6 +2049,10 @@ class ProPurchaseAi {
       ProPlaceTerritory maxPlacedTerritory = null;
       Unit maxPlacedUnit = null;
       for (final ProPlaceTerritory placeTerritory : prioritizedLandTerritories) {
+        // Money from another pool can't pay for this factory
+        if (!resourceTracker.samePool(placeTerritory.getTerritory(), maxTerritory)) {
+          continue;
+        }
         for (final Unit u : findBoughtUnits(placeTerritory.getPlaceUnits())) {
           for (final ProPurchaseOption ppo : purchaseOptions.getLandOptions()) {
             if (u.getType().equals(ppo.getUnitType())
@@ -2107,7 +2111,7 @@ class ProPurchaseAi {
               ProLogger.debug(maxTerritory + ", placedFactory=" + factory);
             } else {
               resourceTracker.purchase(bestFactoryOption, maxTerritory);
-              resourceTracker.removePurchase(maxPlacedOption);
+              resourceTracker.removePurchase(maxPlacedOption, maxTerritory);
               if (maxPlacedTerritory != null) {
                 maxPlacedTerritory.getPlaceUnits().remove(maxPlacedUnit);
               }
@@ -2810,7 +2814,7 @@ class ProPurchaseAi {
                   amphibUnitsToPlace,
                   purchaseTerritories,
                   0,
-                  t);
+                  landTerritory);
               final Map<ProPurchaseOption, Double> amphibEfficiencies = new LinkedHashMap<>();
               for (final ProPurchaseOption ppo : amphibPurchaseOptionsForTerritory) {
                 if (ppo.getTransportCost() <= transportCapacity) {
@@ -2847,7 +2851,7 @@ class ProPurchaseAi {
                   ownedLocalAmphibUnits,
                   amphibUnitsToPlace,
                   remainingUnitProduction,
-                  t);
+                  landTerritory);
               break;
             }
             // Select purchase option
@@ -2934,7 +2938,7 @@ class ProPurchaseAi {
       final List<Unit> ownedLocalAmphibUnits,
       final List<Unit> amphibUnitsToPlace,
       final int remainingUnitProduction,
-      final Territory seaTerritory) {
+      final Territory landTerritory) {
     int remaining = remainingUnitProduction;
     boolean pickFodder = true;
     while (remaining > 0) {
@@ -2944,7 +2948,7 @@ class ProPurchaseAi {
           amphibUnitsToPlace,
           purchaseTerritories,
           0,
-          seaTerritory);
+          landTerritory);
       // Alternate the cheapest-to-ship unit with the best overseas attacker (a transport load).
       final int minTransportCost =
           amphibPurchaseOptions.stream()
@@ -2977,7 +2981,7 @@ class ProPurchaseAi {
         break;
       }
       amphibUnitsToPlace.addAll(selected.get().createTempUnits());
-      resourceTracker.purchase(selected.get());
+      resourceTracker.purchase(selected.get(), landTerritory);
       remaining -= selected.get().getQuantity();
       ProLogger.trace("Selected waiting cargo unit=" + selected.get().getUnitType().getName());
     }
@@ -3351,7 +3355,7 @@ class ProPurchaseAi {
       final List<ProPurchaseOption> supportOptions =
           ProPurchaseValidationUtils.findPurchaseOptionsForTerritory(
               proData, player, options, t, isBid);
-      removed.forEach(u -> resourceTracker.removeTempPurchase(current));
+      removed.forEach(u -> resourceTracker.removeTempPurchase(current, t));
       ProPurchaseValidationUtils.removeInvalidPurchaseOptions(
           proData,
           player,
@@ -3381,8 +3385,8 @@ class ProPurchaseAi {
       if (defendsWorse && !holds(t, defenders)) {
         continue;
       }
-      removed.forEach(u -> resourceTracker.removePurchase(current));
-      resourceTracker.purchase(support.get());
+      removed.forEach(u -> resourceTracker.removePurchase(current, t));
+      resourceTracker.purchase(support.get(), t);
       place.getPlaceUnits().removeAll(removed);
       addUnitsToPlace(place, added);
       ProLogger.info(
@@ -3591,7 +3595,7 @@ class ProPurchaseAi {
         }
 
         // Replace units
-        resourceTracker.removePurchase(minPurchaseOption);
+        resourceTracker.removePurchase(minPurchaseOption, t);
         remainingUpgradeUnits -= minPurchaseOption.getQuantity();
         placeTerritory.getPlaceUnits().removeAll(unitsToRemove);
         ProLogger.trace(t + ", removedUnits=" + unitsToRemove);

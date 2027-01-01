@@ -74,6 +74,13 @@ public class ProSplitResourceTracker extends ProResourceTracker {
   }
 
   @Override
+  public void removePurchase(final ProPurchaseOption ppo, final Territory placeTerr) {
+    if (ppo != null) {
+      poolResources(poolFor(placeTerr)).add(ppo.getCosts());
+    }
+  }
+
+  @Override
   public boolean samePool(final Territory a, final Territory b) {
     return poolFor(a) == poolFor(b);
   }
@@ -103,6 +110,14 @@ public class ProSplitResourceTracker extends ProResourceTracker {
   public void removeTempPurchase(final ProPurchaseOption ppo) {
     if (ppo != null) {
       tempEurope.subtract(ppo.getCosts());
+    }
+  }
+
+  /** No-territory removePurchase: defaults to the Europe pool. */
+  @Override
+  public void removePurchase(final ProPurchaseOption ppo) {
+    if (ppo != null) {
+      europeResources.add(ppo.getCosts());
     }
   }
 
