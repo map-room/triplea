@@ -13,8 +13,8 @@ import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.UnitType;
 import games.strategy.engine.framework.I18n;
-import games.strategy.triplea.Constants;
 import games.strategy.triplea.attachments.UnitAttachment;
+import games.strategy.triplea.delegate.BidPurchaseDelegate;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.image.UnitImageFactory.ImageKey;
 import games.strategy.ui.ScrollableTextField;
@@ -284,7 +284,10 @@ class ProductionPanel extends JPanel {
     setLeft(leftToSpend, totalUnits);
     for (final Rule current : rules) {
       int max = leftToSpend.fitsHowOften(current.getCost());
-      max += current.getQuantity();
+      // what is free fits as often as before, however much of it is selected
+      if (!current.getCost().allValuesEqual(0)) {
+        max += current.getQuantity();
+      }
       if (max < 0) {
         throw new IllegalStateException(
             "Max value negative after sum of fitsHowOften: "
@@ -359,14 +362,8 @@ class ProductionPanel extends JPanel {
   protected ResourceCollection getResources() {
     if (bid) {
       Preconditions.checkState(gamePlayer != null, "bid was true while id is null");
-      // TODO bid only allows you to add PU's to the bid... maybe upgrading Bids so multiple
-      // resources can be given?
       try (GameData.Unlocker ignored = data.acquireReadLock()) {
-        final String propertyName = gamePlayer.getName() + " bid";
-        final int bid = data.getProperties().get(propertyName, 0);
-        final ResourceCollection bidCollection = new ResourceCollection(data);
-        bidCollection.addResource(data.getResourceList().getResourceOrThrow(Constants.PUS), bid);
-        return bidCollection;
+        return BidPurchaseDelegate.getBidLeft(data, gamePlayer);
       }
     }
 

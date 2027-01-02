@@ -8,7 +8,7 @@ import games.strategy.engine.data.Resource;
 import games.strategy.engine.data.TechnologyFrontier;
 import games.strategy.engine.data.changefactory.ChangeFactory;
 import games.strategy.engine.framework.I18n;
-import games.strategy.engine.player.Player;
+import games.strategy.engine.player.PlayerQuestions;
 import games.strategy.engine.random.IRandomStats.DiceType;
 import games.strategy.triplea.Constants;
 import games.strategy.triplea.Properties;
@@ -45,6 +45,8 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
   private int techCost;
   private @Nullable Map<GamePlayer, Collection<TechAdvance>> techs;
   private boolean needToInitialize = true;
+  // Not saved, because a step restored from a save game starts over.
+  private boolean hasRolled = false;
 
   public TechnologyDelegate() {}
 
@@ -58,6 +60,7 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
   @Override
   public void start() {
     super.start();
+    hasRolled = false;
     if (!needToInitialize) {
       return;
     }
@@ -166,6 +169,9 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
       final TechnologyFrontier techToRollFor,
       final int newTokens,
       final IntegerMap<GamePlayer> whoPaysHowMuch) {
+    if (!isLegalRoll(techRolls, techToRollFor, newTokens, whoPaysHowMuch)) {
+      return new TechResults(I18n.text("rules.TechnologyDelegate.rollNotAllowed"));
+    }
     int rollCount = techRolls;
     if (Properties.getWW2V3TechModel(getData().getProperties())) {
       rollCount = newTokens;
@@ -184,14 +190,22 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
       }
       return new TechResults(I18n.text("rules.TechnologyDelegate.noMoreAdvances"));
     }
+    hasRolled = true;
     final String annotation = player.getName() + " rolling for tech.";
     final int[] random;
     int techHits;
     int remainder = 0;
     final int diceSides = data.getDiceSides();
     if (EditDelegate.getEditMode(data.getProperties())) {
-      final Player tripleaPlayer = bridge.getRemotePlayer();
-      random = tripleaPlayer.selectFixedDice(techRolls, diceSides, annotation, diceSides);
+      random =
+          PlayerQuestions.selectFixedDice(
+              bridge,
+              bridge.getGamePlayer(),
+              techRolls,
+              diceSides,
+              annotation,
+              diceSides,
+              () -> bridge.getRandom(diceSides, techRolls, player, DiceType.TECH, annotation));
       techHits = getTechHits(random);
     } else if (Properties.getLowLuckTechOnly(getData().getProperties())) {
       techHits = techRolls / diceSides;
@@ -281,15 +295,48 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
     return new TechResults(random, remainder, techHits, advancesAsString);
   }
 
+  private boolean isLegalRoll(
+      final int techRolls,
+      final @Nullable TechnologyFrontier techToRollFor,
+      final int newTokens,
+      final @Nullable IntegerMap<GamePlayer> whoPaysHowMuch) {
+    if (hasRolled || techRolls < 0 || newTokens < 0) {
+      return false;
+    }
+    if (Properties.getWW2V3TechModel(getData().getProperties())) {
+      // Each token is one roll, and the player rolls all of them for one whole chart.
+      if (techRolls - newTokens != player.getResources().getQuantity(Constants.TECH_TOKENS)
+          || techToRollFor == null
+          || TechAdvance.getPlayerTechCategories(player).stream()
+              .noneMatch(chart -> chart.getTechs().equals(techToRollFor.getTechs()))) {
+        return false;
+      }
+    } else if (Properties.getWW2V2(getData().getProperties())
+        || Properties.getSelectableTechRoll(getData().getProperties())) {
+      if (techToRollFor == null
+          || techToRollFor.isEmpty()
+          || !getAvailableAdvances().containsAll(techToRollFor.getTechs())) {
+        return false;
+      }
+    }
+    if (whoPaysHowMuch == null) {
+      return true;
+    }
+    final PlayerAttachment pa = PlayerAttachment.get(player);
+    final Collection<GamePlayer> helpPay = pa == null ? List.of() : pa.getHelpPayTechCost();
+    return whoPaysHowMuch.isPositive()
+        && whoPaysHowMuch.keySet().stream().allMatch(p -> p.equals(player) || helpPay.contains(p));
+  }
+
   boolean checkEnoughMoney(final int rolls, final IntegerMap<GamePlayer> whoPaysHowMuch) {
     final Resource pus = getData().getResourceList().getResourceOrThrow(Constants.PUS);
-    final int cost = rolls * getTechCost();
+    final long cost = (long) rolls * getTechCost();
     if (whoPaysHowMuch == null || whoPaysHowMuch.isEmpty()) {
       final int has = bridge.getGamePlayer().getResources().getQuantity(pus);
       return has >= cost;
     }
 
-    int runningTotal = 0;
+    long runningTotal = 0;
     for (final Entry<GamePlayer, Integer> entry : whoPaysHowMuch.entrySet()) {
       final int has = entry.getKey().getResources().getQuantity(pus);
       final int paying = entry.getValue();
@@ -374,26 +421,21 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
     }
     final Collection<TechAdvance> newAdvances = new ArrayList<>(hits);
     final String annotation = player.getName() + " rolling to see what tech advances are acquired";
+    final int numDice = hits;
     final int[] random;
     if (Properties.getSelectableTechRoll(getData().getProperties())
         || EditDelegate.getEditMode(getData().getProperties())) {
-      final Player tripleaPlayer = bridge.getRemotePlayer();
-      random = tripleaPlayer.selectFixedDice(hits, 0, annotation, available.size());
+      random =
+          PlayerQuestions.selectFixedDice(
+              bridge,
+              bridge.getGamePlayer(),
+              numDice,
+              0,
+              annotation,
+              available.size(),
+              () -> rollDifferentDice(numDice, available.size(), annotation));
     } else {
-      random = new int[hits];
-      final List<Integer> rolled = new ArrayList<>();
-      // generating discrete rolls. messy, can't think of a more elegant way
-      // hits guaranteed to be less than available at this point.
-      for (int i = 0; i < hits; i++) {
-        int roll = bridge.getRandom(available.size() - i, null, DiceType.ENGINE, annotation);
-        for (final int r : rolled) {
-          if (roll >= r) {
-            roll++;
-          }
-        }
-        random[i] = roll;
-        rolled.add(roll);
-      }
+      random = rollDifferentDice(numDice, available.size(), annotation);
     }
     final List<Integer> rolled = new ArrayList<>();
     for (final int element : random) {
@@ -406,6 +448,24 @@ public class TechnologyDelegate extends BaseTripleADelegate implements ITechDele
     return new RolledAdvances(
         ImmutableList.copyOf(newAdvances),
         Optional.of("Rolls to resolve tech hits: " + MyFormatter.asDice(random)));
+  }
+
+  private int[] rollDifferentDice(final int numDice, final int sides, final String annotation) {
+    final int[] random = new int[numDice];
+    final List<Integer> rolled = new ArrayList<>();
+    // generating discrete rolls. messy, can't think of a more elegant way
+    // numDice guaranteed to be less than sides at this point.
+    for (int i = 0; i < numDice; i++) {
+      int roll = bridge.getRandom(sides - i, null, DiceType.ENGINE, annotation);
+      for (final int r : rolled) {
+        if (roll >= r) {
+          roll++;
+        }
+      }
+      random[i] = roll;
+      rolled.add(roll);
+    }
+    return random;
   }
 
   private List<TechAdvance> getAvailableAdvances() {

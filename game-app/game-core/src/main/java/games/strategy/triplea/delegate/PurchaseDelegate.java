@@ -5,9 +5,13 @@ import games.strategy.engine.data.CompositeChange;
 import games.strategy.engine.data.GamePlayer;
 import games.strategy.engine.data.GameState;
 import games.strategy.engine.data.NamedAttachable;
+import games.strategy.engine.data.ProductionFrontier;
 import games.strategy.engine.data.ProductionRule;
+import games.strategy.engine.data.RepairFrontier;
 import games.strategy.engine.data.RepairRule;
 import games.strategy.engine.data.Resource;
+import games.strategy.engine.data.ResourceCollection;
+import games.strategy.engine.data.Rule;
 import games.strategy.engine.data.Territory;
 import games.strategy.engine.data.Unit;
 import games.strategy.engine.data.UnitType;
@@ -163,6 +167,14 @@ public class PurchaseDelegate extends BaseTripleADelegate
 
   @Override
   public @Nullable String purchase(final IntegerMap<ProductionRule> productionRules) {
+    final ProductionFrontier frontier = player.getProductionFrontier();
+    if (!isLegalOrder(productionRules, frontier == null ? List.of() : frontier.getRules())) {
+      return I18n.text("rules.PurchaseDelegate.purchaseNotAllowed");
+    }
+    final String tooMany = tooManyAtOnce(productionRules);
+    if (tooMany != null) {
+      return tooMany;
+    }
     final IntegerMap<Resource> costs = getCosts(productionRules);
     final IntegerMap<NamedAttachable> results = getResults(productionRules);
     if (!canAfford(costs, player)) {
@@ -251,6 +263,24 @@ public class PurchaseDelegate extends BaseTripleADelegate
 
   @Override
   public @Nullable String purchaseRepair(final Map<Unit, IntegerMap<RepairRule>> repairRules) {
+    final RepairFrontier frontier = player.getRepairFrontier();
+    final Collection<RepairRule> allowedRules = frontier == null ? List.of() : frontier.getRules();
+    if (!repairRules.values().stream().allMatch(rules -> isLegalOrder(rules, allowedRules))) {
+      return I18n.text("rules.PurchaseDelegate.repairNotAllowed");
+    }
+    final Collection<GamePlayer> repairPlayers =
+        GameStepPropertiesHelper.getRepairPlayers(getData(), player);
+    for (final Unit unit : repairRules.keySet()) {
+      if (!repairPlayers.contains(unit.getOwner())) {
+        return I18n.text("rules.PurchaseDelegate.repairOwnerNotAllowed", unit.getOwner().getName());
+      }
+    }
+    for (final IntegerMap<RepairRule> rules : repairRules.values()) {
+      final String tooMany = tooManyAtOnce(rules);
+      if (tooMany != null) {
+        return tooMany;
+      }
+    }
     final IntegerMap<Resource> costs = getRepairCosts(repairRules, player);
     if (!canAfford(costs, player)) {
       return I18n.text("rules.PurchaseDelegate.notEnoughResources");
@@ -309,6 +339,35 @@ public class PurchaseDelegate extends BaseTripleADelegate
     return null;
   }
 
+  /** Whether each rule is one of the allowed rules and has a count of zero or more. */
+  private static boolean isLegalOrder(
+      final IntegerMap<? extends Rule> order, final Collection<? extends Rule> allowedRules) {
+    return order.isPositive()
+        && order.keySet().stream()
+            .allMatch(rule -> allowedRules.stream().anyMatch(allowed -> isSameRule(allowed, rule)));
+  }
+
+  /** What is free is limited to the number that the purchase window offers, as no price does. */
+  private static @Nullable String tooManyAtOnce(final IntegerMap<? extends Rule> order) {
+    for (final Entry<? extends Rule, Integer> entry : order.entrySet()) {
+      if (entry.getValue() > ResourceCollection.MAX_FIT_VALUE
+          && entry.getKey().getCosts().allValuesEqual(0)) {
+        return I18n.text(
+            "rules.PurchaseDelegate.tooManyAtOnce",
+            ResourceCollection.MAX_FIT_VALUE,
+            entry.getKey().getName());
+      }
+    }
+    return null;
+  }
+
+  /** Compares the contents too, because 'equals' looks only at the names. */
+  private static boolean isSameRule(final Rule a, final Rule b) {
+    return a.equals(b)
+        && a.getCosts().equals(b.getCosts())
+        && a.getResults().equals(b.getResults());
+  }
+
   private static IntegerMap<Unit> getUnitRepairs(
       final Map<Unit, IntegerMap<RepairRule>> repairRules) {
     final IntegerMap<Unit> repairMap = new IntegerMap<>();
@@ -327,9 +386,17 @@ public class PurchaseDelegate extends BaseTripleADelegate
   private static IntegerMap<Resource> getCosts(final IntegerMap<ProductionRule> productionRules) {
     final IntegerMap<Resource> costs = new IntegerMap<>();
     for (final ProductionRule rule : productionRules.keySet()) {
-      costs.addMultiple(rule.getCosts(), productionRules.getInt(rule));
+      addCosts(costs, rule, productionRules.getInt(rule));
     }
     return costs;
+  }
+
+  /** Adds the costs of a rule, and stops at the largest int instead of overflowing. */
+  private static void addCosts(final IntegerMap<Resource> costs, final Rule rule, final int count) {
+    for (final Entry<Resource, Integer> cost : rule.getCosts().entrySet()) {
+      final long total = costs.getInt(cost.getKey()) + (long) cost.getValue() * count;
+      costs.put(cost.getKey(), Math.clamp(total, Integer.MIN_VALUE, Integer.MAX_VALUE));
+    }
   }
 
   private IntegerMap<Resource> getRepairCosts(
@@ -337,7 +404,7 @@ public class PurchaseDelegate extends BaseTripleADelegate
     final IntegerMap<Resource> costs = new IntegerMap<>();
     for (final IntegerMap<RepairRule> map : repairRules.values()) {
       for (final RepairRule rule : map.keySet()) {
-        costs.addMultiple(rule.getCosts(), map.getInt(rule));
+        addCosts(costs, rule, map.getInt(rule));
       }
     }
 

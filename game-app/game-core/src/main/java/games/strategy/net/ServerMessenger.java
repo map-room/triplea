@@ -2,6 +2,8 @@ package games.strategy.net;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import games.strategy.engine.framework.GameRunner;
 import games.strategy.engine.framework.startup.mc.messages.ModeratorPromoted;
 import games.strategy.net.nio.NioSocket;
@@ -10,17 +12,18 @@ import games.strategy.net.nio.QuarantineConversation;
 import games.strategy.net.nio.ServerQuarantineConversation;
 import java.io.IOException;
 import java.io.Serializable;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
@@ -60,8 +63,24 @@ public class ServerMessenger implements IServerMessenger, NioSocketListener {
 
   private final Map<UserName, String> cachedMacAddresses = new ConcurrentHashMap<>();
   private final Set<String> miniBannedIpAddresses = new ConcurrentSkipListSet<>();
+
   // names, because players in one household share an IP
+  @Getter(onMethod_ = {@Override})
   private final Set<String> mutedPlayers = new ConcurrentSkipListSet<>();
+
+  private final Set<String> lobbyBannedIpAddresses = new ConcurrentSkipListSet<>();
+
+  /** Addresses the lobby is not asked about again for now. It reports new bans on its own. */
+  private final Cache<String, Boolean> recentlyNotBanned =
+      Caffeine.newBuilder().expireAfterWrite(Duration.ofMinutes(1)).build();
+
+  /**
+   * Banned addresses the lobby is not asked about again for now. Others can't connect while it is
+   * asked, so a banned player who keeps connecting would lock them out. Short, because the lobby
+   * doesn't report when a ban ends.
+   */
+  private final Cache<String, Boolean> recentlyBanned =
+      Caffeine.newBuilder().expireAfterWrite(Duration.ofSeconds(5)).build();
 
   @Setter @Nullable private GameToLobbyConnection gameToLobbyConnection;
 
@@ -177,42 +196,50 @@ public class ServerMessenger implements IServerMessenger, NioSocketListener {
       return false;
     }
 
-    return miniBannedIpAddresses.contains(ip)
-        || (gameToLobbyConnection != null && gameToLobbyConnection.isPlayerBanned(ip));
+    return miniBannedIpAddresses.contains(ip) || lobbyBannedIpAddresses.contains(ip);
+  }
+
+  /**
+   * Asks the lobby whether the player is banned and keeps the answer for {@link #isPlayerBanned}.
+   * The lobby can take many seconds to answer, so this runs on the thread that accepts connections:
+   * the thread that checks logins also reads all game messages.
+   *
+   * @return false if the lobby gave no answer.
+   */
+  private boolean updateLobbyBan(final SocketChannel channel) {
+    try {
+      final String ip = channel.socket().getInetAddress().getHostAddress();
+      if (gameToLobbyConnection == null
+          || recentlyNotBanned.getIfPresent(ip) != null
+          || recentlyBanned.getIfPresent(ip) != null) {
+        return true;
+      }
+      final boolean wasBanned = lobbyBannedIpAddresses.contains(ip);
+      if (gameToLobbyConnection.isPlayerBanned(ip)) {
+        lobbyBannedIpAddresses.add(ip);
+        recentlyBanned.put(ip, true);
+      } else {
+        // keeps a ban that the lobby reported while it was being asked
+        if (wasBanned) {
+          lobbyBannedIpAddresses.remove(ip);
+        }
+        recentlyNotBanned.put(ip, true);
+      }
+      return true;
+    } catch (final RuntimeException e) {
+      log.error("Could not ask the lobby whether a player is banned", e);
+      return false;
+    }
+  }
+
+  /** Refuses logins from an address the lobby has just banned. */
+  public void addLobbyBan(final InetAddress ip) {
+    lobbyBannedIpAddresses.add(ip.getHostAddress());
   }
 
   @Override
   public void banPlayer(final String ip, final String mac) {
     miniBannedIpAddresses.add(ip);
-  }
-
-  /** Bans & disconnects a player. */
-  public void banPlayer(String playerName) {
-    getNodes().stream()
-        .filter(n -> n.getName().equals(playerName))
-        .findAny()
-        .ifPresent(
-            nodeToBan -> {
-              miniBannedIpAddresses.add(nodeToBan.getIpAddress());
-              removeConnection(nodeToBan);
-            });
-  }
-
-  @Override
-  public boolean isMuted(final INode node) {
-    return mutedPlayers.contains(node.getName());
-  }
-
-  /**
-   * Mutes a player, or lets them talk again if they are muted.
-   *
-   * @return True if the player is muted now, empty if there is no such player or it is a moderator.
-   */
-  public Optional<Boolean> toggleMute(final String playerName) {
-    return getNodes().stream()
-        .filter(n -> n.getName().equals(playerName) && !isModerator(n))
-        .findAny()
-        .map(n -> !mutedPlayers.remove(playerName) && mutedPlayers.add(playerName));
   }
 
   private void notifyListeners(final MessageHeader msg) {
@@ -298,8 +325,7 @@ public class ServerMessenger implements IServerMessenger, NioSocketListener {
               }
               continue;
             }
-            // we are not accepting connections
-            if (!acceptNewConnection) {
+            if (!acceptNewConnection || !updateLobbyBan(socketChannel)) {
               try {
                 socketChannel.close();
               } catch (final IOException e) {
@@ -337,14 +363,6 @@ public class ServerMessenger implements IServerMessenger, NioSocketListener {
    */
   private List<INode> getModerators() {
     return nodeJoinOrder.stream().limit(2).toList();
-  }
-
-  /** Disconnects a player by player name. */
-  public void removeConnection(String playerName) {
-    getNodes().stream()
-        .filter(n -> n.getName().equals(playerName))
-        .findAny()
-        .ifPresent(this::removeConnection);
   }
 
   @Override
@@ -414,5 +432,10 @@ public class ServerMessenger implements IServerMessenger, NioSocketListener {
     notifyConnectionsChanged(true, remote);
 
     log.info("Connection added to: {}", remote);
+    // The player can leave while the login is handled. The reader then found nobody to remove, and
+    // nothing else reports this connection again.
+    if (!channel.isOpen()) {
+      socketError(channel, new ClosedChannelException());
+    }
   }
 }
