@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.Getter;
+import lombok.Setter;
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.triplea.java.collections.CollectionUtils;
 import org.triplea.util.Tuple;
@@ -61,7 +62,7 @@ public class ProTerritoryManager {
   @Getter private ProMyMoveOptions defendOptions;
   @Getter private ProOtherMoveOptions alliedAttackOptions;
   @Getter private ProOtherMoveOptions enemyDefendOptions;
-  @Getter private ProOtherMoveOptions enemyAttackOptions;
+  @Getter @Setter private ProOtherMoveOptions enemyAttackOptions;
 
   public ProTerritoryManager(final ProOddsCalculator calc, final ProData proData) {
     this.calc = calc;
@@ -109,7 +110,9 @@ public class ProTerritoryManager {
         proData, player, proData.getMyUnitTerritories(), potentialAttackOptions);
   }
 
+  /** Finds the defend options anew, so that a second plan doesn't add to those of the first. */
   public void populateDefenseOptions(final List<Territory> clearedTerritories) {
+    defendOptions = new ProMyMoveOptions();
     findDefendOptions(
         proData, player, proData.getMyUnitTerritories(), defendOptions, clearedTerritories, false);
   }
@@ -1112,7 +1115,7 @@ public class ProTerritoryManager {
         currentTerritories.add(transportTerritory);
         final Predicate<Unit> canBeTransported =
             isCheckingEnemyAttacks
-                ? ProMatches.unitIsOwnedCombatTransportableUnit(player)
+                ? isWaitingForTransport(player)
                 : ProMatches.unitIsOwnedTransportableUnitAndCanBeLoaded(
                     player, transport, isCombatMove);
         // Get remaining moves
@@ -1274,7 +1277,7 @@ public class ProTerritoryManager {
                     transport,
                     territoriesCanLoadFrom,
                     alreadyAddedToMaxAmphibUnits,
-                    ProMatches.unitIsOwnedCombatTransportableUnit(player))
+                    isWaitingForTransport(player))
                 : ProTransportUtils.getUnitsToTransportFromTerritories(
                     player, transport, territoriesCanLoadFrom, alreadyAddedToMaxAmphibUnits);
 
@@ -1282,6 +1285,12 @@ public class ProTerritoryManager {
         proData.getProTerritory(moveMap, moveTerritory).addMaxAmphibUnits(amphibUnits);
       }
     }
+  }
+
+  /** Whether a transport of {@code player} can fetch a unit, which it can't from another one. */
+  private static Predicate<Unit> isWaitingForTransport(final GamePlayer player) {
+    return ProMatches.unitIsOwnedCombatTransportableUnit(player)
+        .and(Matches.unitIsBeingTransported().negate());
   }
 
   private static void findBombardOptions(

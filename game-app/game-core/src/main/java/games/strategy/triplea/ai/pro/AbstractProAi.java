@@ -36,6 +36,7 @@ import games.strategy.triplea.ai.pro.util.ProPurchaseUtils;
 import games.strategy.triplea.ai.pro.util.ProTransportUtils;
 import games.strategy.triplea.ai.pro.util.WarProductionApplier;
 import games.strategy.triplea.attachments.PoliticalActionAttachment;
+import games.strategy.triplea.delegate.AbstractMoveDelegate;
 import games.strategy.triplea.delegate.DiceRoll;
 import games.strategy.triplea.delegate.Matches;
 import games.strategy.triplea.delegate.PoliticsDelegate;
@@ -64,6 +65,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.Getter;
@@ -128,7 +130,8 @@ public abstract class AbstractProAi extends AbstractAi {
     super(name, playerLabel);
     this.proData = proData;
     calc = new ProOddsCalculator(battleCalculator);
-    combatMoveAi = new ProCombatMoveAi(this);
+    combatMoveAi =
+        new ProCombatMoveAi(this, proData.isBeta() ? ProCombatMoveAi.BATTLE_SET_TRIALS : 0);
     nonCombatMoveAi = new ProNonCombatMoveAi(this);
     purchaseAi = new ProPurchaseAi(this);
     retreatAi = new ProRetreatAi(this);
@@ -351,7 +354,9 @@ public abstract class AbstractProAi extends AbstractAi {
       List<ProBidPlanner.Placement> bidPlan = List.of();
       if (proData.isBeta()) {
         bidPlan =
-            new ProBidPlanner(this, proData, calc, combatMoveAi).plan(data, player, pusToSpend);
+            // By the rules alone: it plans dozens of combat moves
+            new ProBidPlanner(this, proData, calc, new ProCombatMoveAi(this))
+                .plan(data, player, pusToSpend);
         initializeData();
         prepareData(data);
       }
@@ -387,7 +392,7 @@ public abstract class AbstractProAi extends AbstractAi {
         return;
       }
       final GamePlayer playerCopy = dataCopy.getPlayerList().getPlayerId(player.getName());
-      final IMoveDelegate moveDel = dataCopy.getMoveDelegate();
+      final AbstractMoveDelegate moveDel = dataCopy.getMoveDelegate();
       final IDelegateBridge bridge = new ProDummyDelegateBridge(this, playerCopy, dataCopy);
       moveDel.setDelegateBridgeAndPlayer(bridge);
 
@@ -922,8 +927,18 @@ public abstract class AbstractProAi extends AbstractAi {
     final BattleDelegate delegate = data.getBattleDelegate();
     final IBattle battle = delegate.getBattleTracker().getPendingBattle(battleId);
 
-    // If battle is null or amphibious then don't retreat
-    if (battle == null || battleTerritory == null || battle.isAmphibious()) {
+    if (battle == null || battleTerritory == null) {
+      return Optional.empty();
+    }
+    // ProRetreatAi assumes every attacker leaves. Units that landed from the sea never do, and
+    // overland units only with partial amphibious retreat. Paratroopers need an overland way out.
+    // shortcut: paratroopers count as staying even with a way out, check it once that case matters.
+    final Predicate<Unit> staysBehind =
+        Properties.getPartialAmphibiousRetreat(data.getProperties())
+            ? Matches.unitWasAmphibious().or(Matches.unitIsParatrooper())
+            : Matches.unitIsLand();
+    if (battle.isAmphibious()
+        && (!proData.isBeta() || battle.getAttackingUnits().stream().anyMatch(staysBehind))) {
       return Optional.empty();
     }
 
@@ -1139,20 +1154,8 @@ public abstract class AbstractProAi extends AbstractAi {
           }
         }
 
-        // Use bubble sort to save expensive units
-        while (needToCheck) {
-          needToCheck = false;
-          for (int i = 0; i < selectFromSorted.size() - 1; i++) {
-            final Unit unit1 = selectFromSorted.get(i);
-            final Unit unit2 = selectFromSorted.get(i + 1);
-            final double unitCost1 = ProPurchaseUtils.getCost(proData, unit1);
-            final double unitCost2 = ProPurchaseUtils.getCost(proData, unit2);
-            if (unitCost1 > 1.5 * unitCost2) {
-              selectFromSorted.set(i, unit2);
-              selectFromSorted.set(i + 1, unit1);
-              needToCheck = true;
-            }
-          }
+        if (needToCheck) {
+          ProCasualtyUtils.moveDearUnitsBack(selectFromSorted, proData);
         }
       }
     }

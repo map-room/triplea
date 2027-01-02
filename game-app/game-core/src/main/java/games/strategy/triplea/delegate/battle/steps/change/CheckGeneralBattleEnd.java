@@ -39,9 +39,10 @@ public class CheckGeneralBattleEnd implements BattleStep {
 
   // map-room#3698: shared (not static) so that a sibling CheckStalemateBattleEnd constructed for
   // the same round can see this round's cached isStalemate() result instead of recomputing it
-  // from scratch. Not final/Lombok-generated so that old saved games deserializing this class
-  // without the field default it to null, in which case isStalemate() simply skips caching.
-  private final StalemateCache stalemateCache;
+  // from scratch. Transient: it is only a memo, so no save holds it (the text save would otherwise
+  // refuse to convert a game with a battle in progress). It is null after a Java deserialization,
+  // and isStalemate() then skips caching.
+  private final transient StalemateCache stalemateCache;
 
   public CheckGeneralBattleEnd(final BattleState battleState, final BattleActions battleActions) {
     this(battleState, battleActions, new StalemateCache());
