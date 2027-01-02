@@ -1445,9 +1445,13 @@ class ProNonCombatMoveAi {
         // When removing an empty/low-value sea zone, phantom MaxDefenders may have made
         // determineIfMoveTerritoriesCanBeHeld optimistic (CanHold=true). Correct it now so
         // amphib staging (which runs later and reads isCanHold) does not select a zone the
-        // real committed defenders cannot actually protect. (#2945)
+        // real committed defenders cannot actually protect. (#2945) Only where a transport of
+        // ours is or can go: elsewhere this keeps warships from zones that carried planes hold.
         if (patd.getValue() <= 0
             && !canAlreadyBeHeld
+            && Stream.of(patd.getMaxUnits(), patd.getCantMoveUnits(), patd.getMaxAmphibUnits())
+                .flatMap(Collection::stream)
+                .anyMatch(ProMatches.unitIsOwnedTransport(player))
             && patd.getMaxEnemyUnits().stream()
                 .anyMatch(Matches.unitIsSeaTransportButNotCombatSeaTransport().negate())) {
           patd.setCanHold(false);
